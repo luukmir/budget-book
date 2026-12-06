@@ -1,0 +1,459 @@
+import React from 'react';
+import {
+  AlertTriangle,
+  BellRing,
+  ChevronLeft,
+  ChevronRight,
+  Repeat,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react';
+import type { CardHoldSummary, DashboardSummary } from '../../shared/types';
+import { formatDateShort, formatYearMonth, formatYen } from '../lib/format';
+
+interface DashboardTabProps {
+  data: DashboardSummary;
+  selectedYear: number;
+  onChangeYear: (year: number) => void;
+  onOpenSettle: (card: CardHoldSummary) => void;
+  onGoSalaryTab: (yearMonth?: string) => void;
+  onGoSubscriptionsTab: () => void;
+  onGoHistoryTab: () => void;
+  onGoReconcile: () => void;
+}
+
+export const DashboardTab: React.FC<DashboardTabProps> = ({
+  data,
+  selectedYear,
+  onChangeYear,
+  onOpenSettle,
+  onGoSalaryTab,
+  onGoSubscriptionsTab,
+  onGoHistoryTab,
+  onGoReconcile,
+}) => {
+  const statusConfig = {
+    safe: {
+      badge: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+      text: 'text-neutral-500',
+      label: '安全',
+      Icon: ShieldCheck,
+    },
+    caution: {
+      badge: 'bg-amber-50 text-amber-700 border-amber-200',
+      text: 'text-amber-700',
+      label: '注意',
+      Icon: AlertTriangle,
+    },
+    danger: {
+      badge: 'bg-red-50 text-red-700 border-red-200',
+      text: 'text-red-600',
+      label: '不足警告',
+      Icon: ShieldAlert,
+    },
+  }[data.status];
+
+  const StatusIcon = statusConfig.Icon;
+
+  const totalResources = Math.max(1, data.cashPool + data.plannedSalaryThisMonth);
+  const holdRatio = Math.min(100, Math.max(0, (data.totalCardHold / totalResources) * 100));
+  const bufferRatio = Math.min(
+    100 - holdRatio,
+    Math.max(0, (data.settings.safetyBuffer / totalResources) * 100)
+  );
+  const freeRatio = Math.max(0, 100 - holdRatio - bufferRatio);
+
+  const maxAnnualMonth = Math.max(
+    1,
+    ...data.annualIncome.monthlyBreakdown.map((m) => m.salary + m.extra)
+  );
+
+  return (
+    <div className="space-y-4">
+      {/* Notification Banner: 23日以降に未確定の予定給料がある場合の反映漏れ通知 */}
+      {data.unconfirmedOverdueSalaries.length > 0 && (
+        <section className="rounded-2xl bg-amber-50 border border-amber-200 p-4 space-y-2.5">
+          <div className="flex items-start gap-2.5">
+            <BellRing className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-bold text-amber-900">
+                給料の入金確定が未反映です（{data.unconfirmedOverdueSalaries.length}件）
+              </div>
+              <p className="text-[11px] text-amber-800/80 mt-0.5 leading-relaxed">
+                毎月23日の入金見込日を過ぎた予定給料があります。「入金確定」で現金プールへ反映してください。
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            {data.unconfirmedOverdueSalaries.map((ps) => (
+              <div
+                key={ps.id}
+                className="flex items-center justify-between gap-2 rounded-xl bg-white border border-amber-200/80 px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-neutral-900 truncate">{ps.label}</div>
+                  <div className="text-[11px] text-neutral-500 tabular-nums">
+                    {formatYearMonth(ps.yearMonth)} / 概算 {formatYen(ps.estimatedAmount)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onGoSalaryTab(ps.yearMonth)}
+                  className="shrink-0 px-3 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-[11px] transition"
+                >
+                  入金確定へ
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Hero Card: 買付余力 */}
+      <section className="rounded-2xl bg-white border border-neutral-200 p-5">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-medium text-neutral-500">買付余力</span>
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${statusConfig.badge}`}
+          >
+            <StatusIcon className="w-3 h-3" />
+            {statusConfig.label}
+          </span>
+        </div>
+
+        <div
+          className={`text-4xl font-bold tracking-tight tabular-nums mt-1.5 ${
+            data.buyingPower < 0 ? 'text-red-600' : 'text-neutral-900'
+          }`}
+        >
+          {formatYen(data.buyingPower)}
+        </div>
+
+        <p className={`text-xs mt-1 ${statusConfig.text}`}>{data.statusMessage}</p>
+
+        {/* Allowance Guide */}
+        <div className="grid grid-cols-2 gap-2.5 mt-4">
+          <div className="rounded-xl bg-[#f6f7f9] px-3.5 py-2.5">
+            <div className="text-[11px] text-neutral-500">
+              1日目安（残り{data.remainingDaysInMonth}日）
+            </div>
+            <div
+              className={`text-lg font-bold tabular-nums mt-0.5 ${
+                data.dailyAllowance < 0 ? 'text-red-600' : 'text-neutral-900'
+              }`}
+            >
+              {formatYen(data.dailyAllowance)}
+              <span className="text-xs font-normal text-neutral-500"> /日</span>
+            </div>
+          </div>
+          <div className="rounded-xl bg-[#f6f7f9] px-3.5 py-2.5">
+            <div className="text-[11px] text-neutral-500">1週間あたり目安</div>
+            <div
+              className={`text-lg font-bold tabular-nums mt-0.5 ${
+                data.weeklyAllowance < 0 ? 'text-red-600' : 'text-neutral-900'
+              }`}
+            >
+              {formatYen(data.weeklyAllowance)}
+              <span className="text-xs font-normal text-neutral-500"> /週</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Simple Proportion Bar */}
+        <div className="mt-4">
+          <div className="h-2 w-full rounded-full bg-neutral-100 overflow-hidden flex">
+            <div
+              style={{ width: `${freeRatio}%` }}
+              className="bg-emerald-500 transition-all duration-300"
+            />
+            <div
+              style={{ width: `${holdRatio}%` }}
+              className="bg-amber-400 transition-all duration-300"
+            />
+            {bufferRatio > 0 && (
+              <div
+                style={{ width: `${bufferRatio}%` }}
+                className="bg-neutral-400 transition-all duration-300"
+              />
+            )}
+          </div>
+          <div className="flex items-center justify-between text-[10px] text-neutral-500 mt-1.5">
+            <span className="flex items-center gap-1">
+              <span className="w-2 h-2 rounded-full bg-emerald-500" />
+              余力
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="w-2 h-2 rounded-full bg-amber-400" />
+              カード拘束金 {Math.round(holdRatio)}%
+            </span>
+            {data.settings.safetyBuffer > 0 && (
+              <span className="flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full bg-neutral-400" />
+                安全枠
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Formula Breakdown */}
+        <div className="mt-4 pt-3.5 border-t border-neutral-100 grid grid-cols-3 gap-2">
+          <button
+            type="button"
+            onClick={onGoReconcile}
+            className="text-left rounded-lg p-1.5 hover:bg-neutral-50 transition"
+          >
+            <div className="text-[10px] text-neutral-500">現金プール</div>
+            <div className="font-bold tabular-nums text-sm text-neutral-900 mt-0.5">
+              {formatYen(data.cashPool)}
+            </div>
+            <div className="text-[10px] text-neutral-400">手元＋口座</div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onGoSalaryTab()}
+            className="text-left rounded-lg p-1.5 hover:bg-neutral-50 transition"
+          >
+            <div className="text-[10px] text-neutral-500">＋今月予定給料</div>
+            <div className="font-bold tabular-nums text-sm text-emerald-700 mt-0.5">
+              {formatYen(data.plannedSalaryThisMonth, true)}
+            </div>
+            <div className="text-[10px] text-neutral-400">23日見込</div>
+          </button>
+
+          <div className="text-left rounded-lg p-1.5">
+            <div className="text-[10px] text-neutral-500">−カード拘束金</div>
+            <div className="font-bold tabular-nums text-sm text-amber-700 mt-0.5">
+              -{formatYen(data.totalCardHold)}
+            </div>
+            <div className="text-[10px] text-neutral-400">未引落合計</div>
+          </div>
+        </div>
+
+        <div className="mt-2 pt-2 border-t border-neutral-100 flex items-center justify-between text-[11px] text-neutral-500">
+          <span>
+            手元余力（見込除く）:{' '}
+            <strong
+              className={`tabular-nums ${
+                data.immediateBuyingPower < 0 ? 'text-red-600' : 'text-neutral-800'
+              }`}
+            >
+              {formatYen(data.immediateBuyingPower)}
+            </strong>
+          </span>
+          {data.settings.safetyBuffer > 0 && (
+            <span className="tabular-nums">安全枠: -{formatYen(data.settings.safetyBuffer)}</span>
+          )}
+        </div>
+      </section>
+
+      {/* Quick Period Pulse */}
+      <section className="grid grid-cols-3 gap-2.5">
+        <button
+          type="button"
+          onClick={onGoHistoryTab}
+          className="rounded-2xl bg-white border border-neutral-200 p-3 text-left hover:border-neutral-300 transition"
+        >
+          <div className="text-[10px] text-neutral-500">今日の支出</div>
+          <div className="text-base font-bold tabular-nums text-neutral-900 mt-0.5">
+            {formatYen(data.todayExpenseTotal)}
+          </div>
+        </button>
+        <button
+          type="button"
+          onClick={onGoHistoryTab}
+          className="rounded-2xl bg-white border border-neutral-200 p-3 text-left hover:border-neutral-300 transition"
+        >
+          <div className="text-[10px] text-neutral-500">今週</div>
+          <div className="text-base font-bold tabular-nums text-neutral-900 mt-0.5">
+            {formatYen(data.thisWeekExpenseTotal)}
+          </div>
+        </button>
+        <button
+          type="button"
+          onClick={onGoHistoryTab}
+          className="rounded-2xl bg-white border border-neutral-200 p-3 text-left hover:border-neutral-300 transition"
+        >
+          <div className="text-[10px] text-neutral-500">今月の支出</div>
+          <div className="text-base font-bold tabular-nums text-neutral-900 mt-0.5">
+            {formatYen(data.thisMonthExpenseTotal)}
+          </div>
+        </button>
+      </section>
+
+      {/* Subscriptions Quick Link */}
+      <button
+        type="button"
+        onClick={onGoSubscriptionsTab}
+        className="w-full rounded-2xl bg-white border border-neutral-200 hover:border-neutral-300 px-4 py-3 flex items-center justify-between transition text-left"
+      >
+        <div className="flex items-center gap-3">
+          <div className="w-8 h-8 rounded-xl bg-neutral-100 flex items-center justify-center text-neutral-700">
+            <Repeat className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="text-xs font-semibold text-neutral-900">サブスク一括登録・管理</div>
+            <div className="text-[11px] text-neutral-500">
+              {data.activeSubscriptionCount > 0
+                ? `有効 ${data.activeSubscriptionCount}件（月額換算 ${formatYen(data.subscriptionMonthlyEquivalent)}）`
+                : '月額・年額サブスクをまとめて登録'}
+            </div>
+          </div>
+        </div>
+        <ChevronRight className="w-4 h-4 text-neutral-400" />
+      </button>
+
+      {/* Credit Card Holds & Upcoming Debits */}
+      <section className="rounded-2xl bg-white border border-neutral-200 overflow-hidden">
+        <div className="px-4 py-3.5 border-b border-neutral-100 flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-bold text-neutral-900">カード引き落とし予定</h2>
+            <p className="text-[11px] text-neutral-500">土日祝は翌平日に自動調整</p>
+          </div>
+          <div className="text-right">
+            <div className="text-[10px] text-neutral-400">拘束合計</div>
+            <div className="text-sm font-bold tabular-nums text-neutral-900">
+              {formatYen(data.totalCardHold)}
+            </div>
+          </div>
+        </div>
+
+        <div className="divide-y divide-neutral-100">
+          {data.cardSummaries.map((cs) => (
+            <div key={cs.card.id} className="px-4 py-3.5 flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: cs.card.color }}
+                  />
+                  <span className="text-sm font-semibold text-neutral-900">{cs.card.label}</span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-500">
+                    毎月{cs.card.paymentDay}日
+                  </span>
+                </div>
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-neutral-500">
+                  <span>
+                    次回引落:{' '}
+                    <strong className="text-neutral-800 font-medium">
+                      {formatDateShort(cs.nextPaymentDate)}
+                    </strong>
+                  </span>
+                  {cs.nextPaymentAmount > 0 && (
+                    <span className="text-amber-700 tabular-nums">
+                      次回分 {formatYen(cs.nextPaymentAmount)}
+                    </span>
+                  )}
+                  {cs.laterPaymentAmount > 0 && (
+                    <span className="tabular-nums">翌月以降 {formatYen(cs.laterPaymentAmount)}</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5 shrink-0">
+                <div className="text-right">
+                  <div
+                    className={`text-base font-bold tabular-nums ${
+                      cs.unsettledTotal > 0 ? 'text-neutral-900' : 'text-neutral-300'
+                    }`}
+                  >
+                    {formatYen(cs.unsettledTotal)}
+                  </div>
+                  <div className="text-[10px] text-neutral-400">未引落</div>
+                </div>
+                <button
+                  type="button"
+                  disabled={cs.unsettledTotal <= 0}
+                  onClick={() => onOpenSettle(cs)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-neutral-100 hover:bg-neutral-200 text-neutral-800 disabled:opacity-35 disabled:pointer-events-none transition"
+                >
+                  精算
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Annual Income Tracker */}
+      <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-bold text-neutral-900">年間収入サマリー</h2>
+          <div className="flex items-center gap-1 bg-neutral-100 rounded-lg p-0.5">
+            <button
+              type="button"
+              onClick={() => onChangeYear(selectedYear - 1)}
+              className="p-1 text-neutral-500 hover:text-neutral-900"
+              aria-label="前年"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <span className="px-2 text-xs font-semibold tabular-nums text-neutral-800">
+              {selectedYear}年
+            </span>
+            <button
+              type="button"
+              onClick={() => onChangeYear(selectedYear + 1)}
+              className="p-1 text-neutral-500 hover:text-neutral-900"
+              aria-label="翌年"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <div className="rounded-xl bg-[#f6f7f9] p-3">
+            <div className="text-[11px] text-neutral-500">給料枠 年間合計</div>
+            <div className="text-lg font-bold tabular-nums text-emerald-700 mt-0.5">
+              {formatYen(data.annualIncome.salaryTotal)}
+            </div>
+          </div>
+          <div className="rounded-xl bg-[#f6f7f9] p-3">
+            <div className="text-[11px] text-neutral-500">臨時収入枠 年間合計</div>
+            <div className="text-lg font-bold tabular-nums text-blue-700 mt-0.5">
+              {formatYen(data.annualIncome.extraTotal)}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between px-0.5 text-xs text-neutral-500">
+          <span>年間収入 総合計</span>
+          <span className="font-bold tabular-nums text-neutral-900">
+            {formatYen(data.annualIncome.combinedTotal)}
+          </span>
+        </div>
+
+        {/* 12-Month Mini Bar Chart */}
+        <div className="pt-1">
+          <div className="grid grid-cols-12 gap-1 items-end h-14">
+            {data.annualIncome.monthlyBreakdown.map((m) => {
+              const total = m.salary + m.extra;
+              const hTotal = total > 0 ? Math.max(8, (total / maxAnnualMonth) * 100) : 0;
+              const hSalary = total > 0 ? (m.salary / total) * 100 : 0;
+              const hExtra = 100 - hSalary;
+              return (
+                <div key={m.month} className="flex flex-col items-center h-full justify-end">
+                  <div
+                    className="w-full rounded-t-sm overflow-hidden bg-neutral-100 flex flex-col justify-end"
+                    style={{ height: `${hTotal || 6}%` }}
+                    title={`${m.month}月: 給料 ${formatYen(m.salary)} / 臨時 ${formatYen(m.extra)}`}
+                  >
+                    {total > 0 && (
+                      <>
+                        <div className="w-full bg-blue-400" style={{ height: `${hExtra}%` }} />
+                        <div className="w-full bg-emerald-500" style={{ height: `${hSalary}%` }} />
+                      </>
+                    )}
+                  </div>
+                  <span className="text-[9px] text-neutral-400 mt-1 tabular-nums">{m.month}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+};

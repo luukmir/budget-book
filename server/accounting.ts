@@ -1,0 +1,883 @@
+import type { PoolClient } from 'pg';
+import { pool } from './db.js';
+import {
+  CARD_DEFINITIONS,
+  CARD_SOURCES,
+  type AnnualIncomeSummary,
+  type AppSettings,
+  type BalanceAdjustment,
+  type CardHoldSummary,
+  type CardSettlement,
+  type CardSource,
+  type DashboardSummary,
+  type Expense,
+  type ExpenseSource,
+  type Income,
+  type PlannedSalary,
+  type Subscription,
+  type SubscriptionCycle,
+} from '../shared/types.js';
+import {
+  getMonthRange,
+  getNextCardPaymentDate,
+  getSubscriptionCardDueDate,
+  getSundayWeekRange,
+  getTodayJST,
+  parseDateParts,
+} from '../shared/holidays.js';
+
+interface RawExpenseRow {
+  id: number;
+  name: string;
+  amount: number;
+  source: ExpenseSource;
+  date: string;
+  due_date: string | null;
+  memo: string | null;
+  created_at: Date;
+}
+
+interface RawIncomeRow {
+  id: number;
+  category: 'salary' | 'extra';
+  name: string;
+  amount: number;
+  date: string;
+  planned_salary_id: number | null;
+  memo: string | null;
+  created_at: Date;
+}
+
+interface RawPlannedSalaryRow {
+  id: number;
+  year_month: string;
+  label: string;
+  hourly_rate: number;
+  hours: number;
+  extra_allowance: number;
+  status: 'planned' | 'confirmed';
+  confirmed_income_id: number | null;
+  confirmed_amount?: number | null;
+  confirmed_date?: string | null;
+  created_at: Date;
+}
+
+interface RawSettlementRow {
+  id: number;
+  card_source: CardSource;
+  amount: number;
+  settlement_date: string;
+  mode: 'auto' | 'manual_full' | 'manual_partial';
+  note: string | null;
+  created_at: Date;
+}
+
+interface RawAdjustmentRow {
+  id: number;
+  date: string;
+  expected_balance: number;
+  actual_balance: number;
+  delta: number;
+  note: string | null;
+  created_at: Date;
+}
+
+interface RawSubscriptionRow {
+  id: number;
+  name: string;
+  amount: number;
+  cycle: SubscriptionCycle;
+  billing_month: number | null;
+  source: ExpenseSource;
+  active: boolean;
+  start_year_month: string;
+  memo: string | null;
+  created_at: Date;
+}
+
+export function computeSubscriptionNextBillingYm(
+  sub: { cycle: SubscriptionCycle; billingMonth: number | null; startYearMonth: string },
+  currentYearMonth: string,
+  postedThisMonth: boolean
+): string {
+  const [cy, cm] = currentYearMonth.split('-').map(Number);
+  const nextMonthY = cm === 12 ? cy + 1 : cy;
+  const nextMonthM = cm === 12 ? 1 : cm + 1;
+  const nextYm = `${String(nextMonthY).padStart(4, '0')}-${String(nextMonthM).padStart(2, '0')}`;
+
+  const baseYm = sub.startYearMonth > currentYearMonth
+    ? sub.startYearMonth
+    : postedThisMonth
+      ? nextYm
+      : currentYearMonth;
+
+  if (sub.cycle === 'monthly') {
+    return baseYm;
+  }
+
+  const targetMonth = sub.billingMonth ?? 1;
+  const [by, bm] = baseYm.split('-').map(Number);
+  const targetYear = targetMonth >= bm ? by : by + 1;
+  return `${String(targetYear).padStart(4, '0')}-${String(targetMonth).padStart(2, '0')}`;
+}
+
+export async function listSubscriptions(todayStr: string = getTodayJST()): Promise<Subscription[]> {
+  const currentYearMonth = todayStr.slice(0, 7);
+  const [subRes, runRes] = await Promise.all([
+    pool.query<RawSubscriptionRow>(
+      `SELECT id, name, amount, cycle, billing_month, source, active, start_year_month, memo, created_at
+       FROM subscriptions
+       ORDER BY active DESC, cycle ASC, billing_month ASC NULLS FIRST, id ASC`
+    ),
+    pool.query<{ subscription_id: number }>(
+      `SELECT subscription_id FROM subscription_runs WHERE billing_year_month = $1`,
+      [currentYearMonth]
+    ),
+  ]);
+
+  const postedSet = new Set(runRes.rows.map((r) => r.subscription_id));
+
+  return subRes.rows.map((row) => {
+    const postedThisMonth = postedSet.has(row.id);
+    const nextBillingYm = computeSubscriptionNextBillingYm(
+      {
+        cycle: row.cycle,
+        billingMonth: row.billing_month,
+        startYearMonth: row.start_year_month,
+      },
+      currentYearMonth,
+      postedThisMonth
+    );
+    const nextDueDate =
+      row.source === 'cash'
+        ? null
+        : getSubscriptionCardDueDate(row.source, nextBillingYm);
+
+    return {
+      id: row.id,
+      name: row.name,
+      amount: Number(row.amount),
+      cycle: row.cycle,
+      billingMonth: row.billing_month !== null ? Number(row.billing_month) : null,
+      source: row.source,
+      active: Boolean(row.active),
+      startYearMonth: row.start_year_month,
+      memo: row.memo,
+      createdAt: row.created_at.toISOString(),
+      postedThisMonth,
+      nextDueDate,
+    };
+  });
+}
+
+/**
+ * Automatically materialize active subscriptions due in the current month into expenses.
+ * Card subscriptions are scheduled for the card's payment date in the NEXT month (土日祝→翌平日).
+ */
+export async function runAutoSubscriptions(todayStr: string = getTodayJST()): Promise<number> {
+  const currentYearMonth = todayStr.slice(0, 7);
+  const currentMonth = Number(todayStr.slice(5, 7));
+  const expenseDate = `${currentYearMonth}-01`;
+
+  const client = await pool.connect();
+  let createdCount = 0;
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(94827166)');
+
+    const { rows: subs } = await client.query<RawSubscriptionRow>(
+      `SELECT id, name, amount, cycle, billing_month, source, active, start_year_month, memo, created_at
+       FROM subscriptions
+       WHERE active = TRUE AND start_year_month <= $1
+       ORDER BY id ASC`,
+      [currentYearMonth]
+    );
+
+    for (const sub of subs) {
+      if (sub.cycle === 'yearly' && Number(sub.billing_month) !== currentMonth) {
+        continue;
+      }
+
+      const { rows: existing } = await client.query(
+        `SELECT 1 FROM subscription_runs
+         WHERE subscription_id = $1 AND billing_year_month = $2`,
+        [sub.id, currentYearMonth]
+      );
+      if (existing.length > 0) continue;
+
+      const dueDate =
+        sub.source === 'cash'
+          ? null
+          : getSubscriptionCardDueDate(sub.source, currentYearMonth);
+      const memoText = sub.memo
+        ? `サブスク (${sub.cycle === 'yearly' ? '年額' : '月額'}) / ${sub.memo}`
+        : `サブスク (${sub.cycle === 'yearly' ? '年額' : '月額'})`;
+
+      const expRes = await client.query<{ id: number }>(
+        `INSERT INTO expenses (name, amount, source, date, due_date, memo)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id`,
+        [sub.name, Number(sub.amount), sub.source, expenseDate, dueDate, memoText]
+      );
+
+      await client.query(
+        `INSERT INTO subscription_runs (subscription_id, billing_year_month, expense_id)
+         VALUES ($1, $2, $3)`,
+        [sub.id, currentYearMonth, expRes.rows[0].id]
+      );
+      createdCount += 1;
+    }
+
+    await client.query('COMMIT');
+    return createdCount;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export function mapPlannedSalary(row: RawPlannedSalaryRow): PlannedSalary {
+  const hours = Number(row.hours);
+  const hourlyRate = Number(row.hourly_rate);
+  const extraAllowance = Number(row.extra_allowance);
+  return {
+    id: row.id,
+    yearMonth: row.year_month,
+    label: row.label,
+    hourlyRate,
+    hours,
+    extraAllowance,
+    estimatedAmount: Math.round(hourlyRate * hours) + extraAllowance,
+    status: row.status,
+    confirmedIncomeId: row.confirmed_income_id,
+    confirmedAmount:
+      row.confirmed_amount !== undefined && row.confirmed_amount !== null
+        ? Number(row.confirmed_amount)
+        : null,
+    confirmedDate: row.confirmed_date ?? null,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export function mapIncome(row: RawIncomeRow): Income {
+  return {
+    id: row.id,
+    category: row.category,
+    name: row.name,
+    amount: Number(row.amount),
+    date: row.date,
+    plannedSalaryId: row.planned_salary_id,
+    memo: row.memo,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export function mapSettlement(row: RawSettlementRow): CardSettlement {
+  return {
+    id: row.id,
+    cardSource: row.card_source,
+    amount: Number(row.amount),
+    settlementDate: row.settlement_date,
+    mode: row.mode,
+    note: row.note,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export function mapAdjustment(row: RawAdjustmentRow): BalanceAdjustment {
+  return {
+    id: row.id,
+    date: row.date,
+    expectedBalance: Number(row.expected_balance),
+    actualBalance: Number(row.actual_balance),
+    delta: Number(row.delta),
+    note: row.note,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+export async function getSettings(client?: PoolClient): Promise<AppSettings> {
+  const db = client ?? pool;
+  const { rows } = await db.query<{
+    initial_cash_pool: number;
+    safety_buffer: number;
+    auto_settle_cards: boolean;
+    default_expense_source: ExpenseSource;
+  }>('SELECT initial_cash_pool, safety_buffer, auto_settle_cards, default_expense_source FROM app_settings WHERE id = 1');
+
+  const row = rows[0];
+  return {
+    initialCashPool: Number(row?.initial_cash_pool ?? 0),
+    safetyBuffer: Number(row?.safety_buffer ?? 0),
+    autoSettleCards: Boolean(row?.auto_settle_cards ?? true),
+    defaultExpenseSource: row?.default_expense_source ?? 'smbc',
+  };
+}
+
+/**
+ * Automatically settle any card charges whose business-day-adjusted due_date <= today.
+ * Uses an advisory lock so concurrent requests never double-settle.
+ */
+export async function runAutoSettlements(todayStr: string = getTodayJST()): Promise<number> {
+  const client = await pool.connect();
+  let createdCount = 0;
+  try {
+    await client.query('BEGIN');
+    // Transaction-scoped advisory lock
+    await client.query('SELECT pg_advisory_xact_lock(94827165)');
+
+    const settings = await getSettings(client);
+    if (!settings.autoSettleCards) {
+      await client.query('COMMIT');
+      return 0;
+    }
+
+    for (const card of CARD_SOURCES) {
+      // Total card expenses whose due_date has arrived (<= todayStr) grouped by due_date
+      const { rows: dueBuckets } = await client.query<{ due_date: string; total: number }>(
+        `SELECT due_date, SUM(amount)::bigint AS total
+         FROM expenses
+         WHERE source = $1 AND due_date IS NOT NULL AND due_date <= $2
+         GROUP BY due_date
+         ORDER BY due_date ASC`,
+        [card, todayStr]
+      );
+
+      if (dueBuckets.length === 0) continue;
+
+      const { rows: settledRows } = await client.query<{ total: number }>(
+        `SELECT COALESCE(SUM(amount), 0)::bigint AS total
+         FROM card_settlements
+         WHERE card_source = $1`,
+        [card]
+      );
+
+      let alreadySettled = Number(settledRows[0]?.total ?? 0);
+
+      for (const bucket of dueBuckets) {
+        const bucketTotal = Number(bucket.total);
+        if (alreadySettled >= bucketTotal) {
+          alreadySettled -= bucketTotal;
+          continue;
+        }
+        const remainingToSettle = bucketTotal - alreadySettled;
+        alreadySettled = 0;
+
+        if (remainingToSettle > 0) {
+          await client.query(
+            `INSERT INTO card_settlements (card_source, amount, settlement_date, mode, note)
+             VALUES ($1, $2, $3, 'auto', $4)`,
+            [
+              card,
+              remainingToSettle,
+              bucket.due_date,
+              `${CARD_DEFINITIONS[card].label} 自動引き落とし (${bucket.due_date})`,
+            ]
+          );
+          createdCount += 1;
+        }
+      }
+    }
+
+    await client.query('COMMIT');
+    return createdCount;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Allocate settled amounts FIFO across each card's expenses sorted by (due_date ASC, date ASC, id ASC).
+ * Returns enriched Expense objects with settledAmount & isSettled, plus per-card remaining breakdown.
+ */
+export function allocateCardSettlements(
+  rawExpenses: RawExpenseRow[],
+  settlementTotalsByCard: Record<CardSource, number>
+): {
+  expenses: Expense[];
+  unsettledByCard: Record<CardSource, Map<string, number>>;
+  totalUnsettledByCard: Record<CardSource, number>;
+} {
+  const remainingSettled: Record<CardSource, number> = {
+    smbc: settlementTotalsByCard.smbc ?? 0,
+    jcb: settlementTotalsByCard.jcb ?? 0,
+    view: settlementTotalsByCard.view ?? 0,
+  };
+
+  // Sort FIFO for deterministic allocation
+  const sortedForFifo = [...rawExpenses].sort((a, b) => {
+    const dueA = a.due_date ?? a.date;
+    const dueB = b.due_date ?? b.date;
+    if (dueA !== dueB) return dueA.localeCompare(dueB);
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    return a.id - b.id;
+  });
+
+  const settledMap = new Map<number, number>();
+  const unsettledByCard: Record<CardSource, Map<string, number>> = {
+    smbc: new Map(),
+    jcb: new Map(),
+    view: new Map(),
+  };
+  const totalUnsettledByCard: Record<CardSource, number> = {
+    smbc: 0,
+    jcb: 0,
+    view: 0,
+  };
+
+  for (const row of sortedForFifo) {
+    const amt = Number(row.amount);
+    if (row.source === 'cash') {
+      settledMap.set(row.id, amt);
+      continue;
+    }
+
+    const card = row.source;
+    const alloc = Math.min(amt, remainingSettled[card]);
+    remainingSettled[card] -= alloc;
+    settledMap.set(row.id, alloc);
+
+    const unsettled = amt - alloc;
+    if (unsettled > 0) {
+      totalUnsettledByCard[card] += unsettled;
+      const dueKey = row.due_date ?? row.date;
+      unsettledByCard[card].set(dueKey, (unsettledByCard[card].get(dueKey) ?? 0) + unsettled);
+    }
+  }
+
+  const expenses: Expense[] = rawExpenses.map((row) => {
+    const amt = Number(row.amount);
+    const settledAmount = settledMap.get(row.id) ?? 0;
+    return {
+      id: row.id,
+      name: row.name,
+      amount: amt,
+      source: row.source,
+      date: row.date,
+      dueDate: row.due_date,
+      memo: row.memo,
+      createdAt: row.created_at.toISOString(),
+      settledAmount,
+      isSettled: settledAmount >= amt,
+    };
+  });
+
+  return { expenses, unsettledByCard, totalUnsettledByCard };
+}
+
+export async function getAllAllocatedExpenses(): Promise<{
+  expenses: Expense[];
+  settlements: CardSettlement[];
+  unsettledByCard: Record<CardSource, Map<string, number>>;
+  totalUnsettledByCard: Record<CardSource, number>;
+  settlementTotalsByCard: Record<CardSource, number>;
+}> {
+  const [expRes, setRes] = await Promise.all([
+    pool.query<RawExpenseRow>(
+      `SELECT id, name, amount, source, date, due_date, memo, created_at
+       FROM expenses
+       ORDER BY date DESC, id DESC`
+    ),
+    pool.query<RawSettlementRow>(
+      `SELECT id, card_source, amount, settlement_date, mode, note, created_at
+       FROM card_settlements
+       ORDER BY settlement_date DESC, id DESC`
+    ),
+  ]);
+
+  const settlements = setRes.rows.map(mapSettlement);
+  const settlementTotalsByCard: Record<CardSource, number> = { smbc: 0, jcb: 0, view: 0 };
+  for (const s of settlements) {
+    settlementTotalsByCard[s.cardSource] += s.amount;
+  }
+
+  const { expenses, unsettledByCard, totalUnsettledByCard } = allocateCardSettlements(
+    expRes.rows,
+    settlementTotalsByCard
+  );
+
+  return {
+    expenses,
+    settlements,
+    unsettledByCard,
+    totalUnsettledByCard,
+    settlementTotalsByCard,
+  };
+}
+
+export async function computeCurrentCashPool(): Promise<number> {
+  const [settings, incRes, adjRes, cashExpRes, setRes] = await Promise.all([
+    getSettings(),
+    pool.query<{ total: number }>('SELECT COALESCE(SUM(amount), 0)::bigint AS total FROM incomes'),
+    pool.query<{ total: number }>(
+      'SELECT COALESCE(SUM(delta), 0)::bigint AS total FROM balance_adjustments'
+    ),
+    pool.query<{ total: number }>(
+      `SELECT COALESCE(SUM(amount), 0)::bigint AS total FROM expenses WHERE source = 'cash'`
+    ),
+    pool.query<{ total: number }>(
+      'SELECT COALESCE(SUM(amount), 0)::bigint AS total FROM card_settlements'
+    ),
+  ]);
+
+  const incomesTotal = Number(incRes.rows[0]?.total ?? 0);
+  const adjustmentsTotal = Number(adjRes.rows[0]?.total ?? 0);
+  const cashExpensesTotal = Number(cashExpRes.rows[0]?.total ?? 0);
+  const cardSettlementsTotal = Number(setRes.rows[0]?.total ?? 0);
+
+  return (
+    settings.initialCashPool +
+    incomesTotal +
+    adjustmentsTotal -
+    cashExpensesTotal -
+    cardSettlementsTotal
+  );
+}
+
+export interface DebitShortfall {
+  dueDate: string;
+  shortfall: number;
+}
+
+/**
+ * Chronologically simulate upcoming card debits against current cashPool,
+ * assuming each unconfirmed planned salary is deposited on the 23rd of its yearMonth.
+ * Returns the earliest shortfall if any debit date drops projected cash below 0, else null.
+ */
+export function checkCardDebitShortfall(
+  cashPool: number,
+  cardSchedules: Array<{ dueDate: string; amount: number }>,
+  plannedSalaries: Array<{
+    yearMonth: string;
+    estimatedAmount: number;
+    status: 'planned' | 'confirmed';
+  }>
+): DebitShortfall | null {
+  type CashEvent = { date: string; kind: 'salary' | 'debit'; amount: number };
+  const events: CashEvent[] = [];
+
+  for (const s of cardSchedules) {
+    if (s.amount > 0) {
+      events.push({ date: s.dueDate, kind: 'debit', amount: s.amount });
+    }
+  }
+  if (events.length === 0) return null;
+
+  for (const ps of plannedSalaries) {
+    if (ps.status === 'planned' && ps.estimatedAmount > 0) {
+      events.push({
+        date: `${ps.yearMonth}-23`,
+        kind: 'salary',
+        amount: ps.estimatedAmount,
+      });
+    }
+  }
+
+  // Sort chronologically; on the same date, salary deposits before card debits
+  events.sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    if (a.kind === b.kind) return 0;
+    return a.kind === 'salary' ? -1 : 1;
+  });
+
+  let runningCash = cashPool;
+  let i = 0;
+  while (i < events.length) {
+    const currentDate = events[i].date;
+    let hadDebit = false;
+    while (i < events.length && events[i].date === currentDate) {
+      if (events[i].kind === 'salary') {
+        runningCash += events[i].amount;
+      } else {
+        runningCash -= events[i].amount;
+        hadDebit = true;
+      }
+      i++;
+    }
+    if (hadDebit && runningCash < 0) {
+      return { dueDate: currentDate, shortfall: -runningCash };
+    }
+  }
+
+  return null;
+}
+
+export function getOverdueUnconfirmedSalaries(
+  plannedSalaries: PlannedSalary[],
+  todayStr: string
+): PlannedSalary[] {
+  return plannedSalaries
+    .filter(
+      (ps) =>
+        ps.status === 'planned' &&
+        ps.estimatedAmount > 0 &&
+        `${ps.yearMonth}-23` <= todayStr
+    )
+    .sort((a, b) => a.yearMonth.localeCompare(b.yearMonth) || a.id - b.id);
+}
+
+export async function buildDashboardSummary(options?: {
+  year?: number;
+  today?: string;
+}): Promise<DashboardSummary> {
+  const today = options?.today ?? getTodayJST();
+  await runAutoSubscriptions(today);
+  await runAutoSettlements(today);
+
+  const { year: todayYear, month: todayMonth, day: todayDay } = parseDateParts(today);
+  const currentYearMonth = `${String(todayYear).padStart(4, '0')}-${String(todayMonth).padStart(2, '0')}`;
+  const targetYear = options?.year ?? todayYear;
+  const monthRange = getMonthRange(currentYearMonth);
+  const weekRange = getSundayWeekRange(today);
+
+  const [
+    settings,
+    allocated,
+    incomesRes,
+    plannedRes,
+    adjRes,
+    activeSubsRes,
+  ] = await Promise.all([
+    getSettings(),
+    getAllAllocatedExpenses(),
+    pool.query<RawIncomeRow>(
+      'SELECT id, category, name, amount, date, planned_salary_id, memo, created_at FROM incomes ORDER BY date DESC, id DESC'
+    ),
+    pool.query<RawPlannedSalaryRow>(
+      `SELECT ps.id, ps.year_month, ps.label, ps.hourly_rate, ps.hours, ps.extra_allowance,
+              ps.status, ps.confirmed_income_id, ps.created_at,
+              i.amount AS confirmed_amount, i.date AS confirmed_date
+       FROM planned_salaries ps
+       LEFT JOIN incomes i ON i.id = ps.confirmed_income_id
+       ORDER BY ps.year_month DESC, ps.id ASC`
+    ),
+    pool.query<{ total: number }>(
+      'SELECT COALESCE(SUM(delta), 0)::bigint AS total FROM balance_adjustments'
+    ),
+    pool.query<{ amount: number; cycle: SubscriptionCycle }>(
+      'SELECT amount, cycle FROM subscriptions WHERE active = TRUE'
+    ),
+  ]);
+
+  const activeSubscriptionCount = activeSubsRes.rows.length;
+  const subscriptionMonthlyEquivalent = Math.round(
+    activeSubsRes.rows.reduce(
+      (sum, s) => sum + (s.cycle === 'yearly' ? Number(s.amount) / 12 : Number(s.amount)),
+      0
+    )
+  );
+
+  const incomes = incomesRes.rows.map(mapIncome);
+  const plannedSalaries = plannedRes.rows.map(mapPlannedSalary);
+  const adjustmentsTotal = Number(adjRes.rows[0]?.total ?? 0);
+
+  // Cash pool calculation
+  let totalIncomesAll = 0;
+  let thisMonthIncomeTotal = 0;
+  for (const inc of incomes) {
+    totalIncomesAll += inc.amount;
+    if (inc.date >= monthRange.start && inc.date <= monthRange.end) {
+      thisMonthIncomeTotal += inc.amount;
+    }
+  }
+
+  let cashExpensesAll = 0;
+  let thisMonthExpenseTotal = 0;
+  let todayExpenseTotal = 0;
+  let thisWeekExpenseTotal = 0;
+  for (const exp of allocated.expenses) {
+    if (exp.source === 'cash') {
+      cashExpensesAll += exp.amount;
+    }
+    if (exp.date >= monthRange.start && exp.date <= monthRange.end) {
+      thisMonthExpenseTotal += exp.amount;
+    }
+    if (exp.date === today) {
+      todayExpenseTotal += exp.amount;
+    }
+    if (exp.date >= weekRange.start && exp.date <= weekRange.end) {
+      thisWeekExpenseTotal += exp.amount;
+    }
+  }
+
+  const totalCardSettlements =
+    allocated.settlementTotalsByCard.smbc +
+    allocated.settlementTotalsByCard.jcb +
+    allocated.settlementTotalsByCard.view;
+
+  const cashPool =
+    settings.initialCashPool +
+    totalIncomesAll +
+    adjustmentsTotal -
+    cashExpensesAll -
+    totalCardSettlements;
+
+  const totalCardHold =
+    allocated.totalUnsettledByCard.smbc +
+    allocated.totalUnsettledByCard.jcb +
+    allocated.totalUnsettledByCard.view;
+
+  let plannedSalaryThisMonth = 0;
+  let plannedSalaryAll = 0;
+  for (const ps of plannedSalaries) {
+    if (ps.status === 'planned') {
+      plannedSalaryAll += ps.estimatedAmount;
+      if (ps.yearMonth === currentYearMonth) {
+        plannedSalaryThisMonth += ps.estimatedAmount;
+      }
+    }
+  }
+
+  const immediateBuyingPower = cashPool - totalCardHold;
+  const buyingPowerRaw = cashPool + plannedSalaryThisMonth - totalCardHold;
+  const buyingPower = buyingPowerRaw - settings.safetyBuffer;
+
+  const remainingDaysInMonth = Math.max(1, monthRange.days - todayDay + 1);
+  const dailyAllowance = Math.floor(buyingPower / remainingDaysInMonth);
+  const weeklyAllowance = Math.floor(dailyAllowance * Math.min(7, remainingDaysInMonth));
+
+  // Per-card hold & upcoming debit schedule
+  const cardSummaries: CardHoldSummary[] = CARD_SOURCES.map((card) => {
+    const nextPaymentDate = getNextCardPaymentDate(card, today);
+    const map = allocated.unsettledByCard[card];
+    const upcomingSchedule = Array.from(map.entries())
+      .map(([dueDate, amount]) => ({ dueDate, amount }))
+      .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+
+    let nextPaymentAmount = 0;
+    let laterPaymentAmount = 0;
+    for (const item of upcomingSchedule) {
+      if (item.dueDate <= nextPaymentDate) {
+        nextPaymentAmount += item.amount;
+      } else {
+        laterPaymentAmount += item.amount;
+      }
+    }
+
+    return {
+      card: CARD_DEFINITIONS[card],
+      unsettledTotal: allocated.totalUnsettledByCard[card],
+      nextPaymentDate,
+      nextPaymentAmount,
+      laterPaymentAmount,
+      upcomingSchedule,
+    };
+  });
+
+  // Chronological check assuming planned salaries are deposited on the 23rd of their yearMonth
+  const allUpcomingDebits = cardSummaries.flatMap((c) => c.upcomingSchedule);
+  const debitShortfall = checkCardDebitShortfall(cashPool, allUpcomingDebits, plannedSalaries);
+  const nextTotalDebitWarning = debitShortfall !== null;
+
+  let status: 'safe' | 'caution' | 'danger' = 'safe';
+  let statusMessage = '買付余力は安全圏です';
+  if (buyingPower < 0) {
+    status = 'danger';
+    statusMessage = '買付余力がマイナスです！追加支出を控えてください';
+  } else if (debitShortfall) {
+    status = 'danger';
+    const [, sm, sd] = debitShortfall.dueDate.split('-').map(Number);
+    statusMessage = `${sm}/${sd} のカード引き落としで ¥${debitShortfall.shortfall.toLocaleString('ja-JP')} 不足する見込みです（毎月23日給料加算考慮）`;
+  } else if (dailyAllowance < 1500) {
+    status = 'caution';
+    statusMessage = '1日あたりの使える目安が少なくなっています';
+  }
+
+  // Annual income breakdown (salary vs extra separated!)
+  const yearPrefix = `${String(targetYear).padStart(4, '0')}-`;
+  const monthlyBreakdown = Array.from({ length: 12 }, (_, idx) => ({
+    month: idx + 1,
+    salary: 0,
+    extra: 0,
+    expense: 0,
+  }));
+
+  let salaryTotal = 0;
+  let extraTotal = 0;
+  for (const inc of incomes) {
+    if (inc.date.startsWith(yearPrefix)) {
+      const m = Number(inc.date.slice(5, 7)) - 1;
+      if (inc.category === 'salary') {
+        salaryTotal += inc.amount;
+        if (m >= 0 && m < 12) monthlyBreakdown[m].salary += inc.amount;
+      } else {
+        extraTotal += inc.amount;
+        if (m >= 0 && m < 12) monthlyBreakdown[m].extra += inc.amount;
+      }
+    }
+  }
+  for (const exp of allocated.expenses) {
+    if (exp.date.startsWith(yearPrefix)) {
+      const m = Number(exp.date.slice(5, 7)) - 1;
+      if (m >= 0 && m < 12) monthlyBreakdown[m].expense += exp.amount;
+    }
+  }
+
+  const annualIncome: AnnualIncomeSummary = {
+    year: targetYear,
+    salaryTotal,
+    extraTotal,
+    combinedTotal: salaryTotal + extraTotal,
+    monthlyBreakdown,
+  };
+
+  // Recent distinct names for fast 1-tap suggestions
+  const recentExpenseNames: string[] = [];
+  const seenExp = new Set<string>();
+  for (const exp of allocated.expenses) {
+    if (!seenExp.has(exp.name)) {
+      seenExp.add(exp.name);
+      recentExpenseNames.push(exp.name);
+      if (recentExpenseNames.length >= 12) break;
+    }
+  }
+
+  const recentIncomeNames: string[] = [];
+  const seenInc = new Set<string>();
+  for (const inc of incomes) {
+    if (!seenInc.has(inc.name)) {
+      seenInc.add(inc.name);
+      recentIncomeNames.push(inc.name);
+      if (recentIncomeNames.length >= 10) break;
+    }
+  }
+
+  const unconfirmedOverdueSalaries = getOverdueUnconfirmedSalaries(plannedSalaries, today);
+
+  return {
+    today,
+    currentYearMonth,
+    settings,
+    cashPool,
+    totalCardHold,
+    plannedSalaryThisMonth,
+    plannedSalaryAll,
+    immediateBuyingPower,
+    buyingPower,
+    buyingPowerRaw,
+    remainingDaysInMonth,
+    dailyAllowance,
+    weeklyAllowance,
+    status,
+    statusMessage,
+    nextTotalDebitWarning,
+    thisMonthExpenseTotal,
+    thisMonthIncomeTotal,
+    todayExpenseTotal,
+    thisWeekExpenseTotal,
+    activeSubscriptionCount,
+    subscriptionMonthlyEquivalent,
+    unconfirmedOverdueSalaries,
+    cardSummaries,
+    annualIncome,
+    recentNames: {
+      expense: recentExpenseNames,
+      income: recentIncomeNames,
+    },
+  };
+}

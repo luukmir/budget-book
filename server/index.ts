@@ -1,0 +1,1078 @@
+import { Hono } from 'hono';
+import { serve } from '@hono/node-server';
+import { serveStatic } from '@hono/node-server/serve-static';
+import fs from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import { initDb, pool } from './db.js';
+import {
+  buildDashboardSummary,
+  computeCurrentCashPool,
+  getAllAllocatedExpenses,
+  getSettings,
+  listSubscriptions,
+  mapAdjustment,
+  mapIncome,
+  mapPlannedSalary,
+  mapSettlement,
+  runAutoSettlements,
+  runAutoSubscriptions,
+} from './accounting.js';
+import {
+  calculateCardDueDate,
+  getMonthRange,
+  getSubscriptionCardDueDate,
+  getSundayWeekRange,
+  getTodayJST,
+} from '../shared/holidays.js';
+import {
+  CARD_SOURCES,
+  EXPENSE_SOURCES,
+  type CardSource,
+  type ExpenseSource,
+  type IncomeCategory,
+} from '../shared/types.js';
+
+dotenv.config();
+
+const app = new Hono();
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const YM_RE = /^\d{4}-\d{2}$/;
+
+function isValidExpenseSource(v: unknown): v is ExpenseSource {
+  return typeof v === 'string' && EXPENSE_SOURCES.includes(v as ExpenseSource);
+}
+
+function isValidCardSource(v: unknown): v is CardSource {
+  return typeof v === 'string' && CARD_SOURCES.includes(v as CardSource);
+}
+
+function isValidIncomeCategory(v: unknown): v is IncomeCategory {
+  return v === 'salary' || v === 'extra';
+}
+
+// Health check
+app.get('/api/health', async (c) => {
+  await pool.query('SELECT 1');
+  return c.json({ ok: true, today: getTodayJST() });
+});
+
+// Dashboard summary (runs auto-settlements first)
+app.get('/api/dashboard', async (c) => {
+  const yearParam = c.req.query('year');
+  const year = yearParam && /^\d{4}$/.test(yearParam) ? Number(yearParam) : undefined;
+  const summary = await buildDashboardSummary({ year });
+  return c.json(summary);
+});
+
+// Period transactions (daily / weekly Sunday-start / monthly 1st-to-end)
+app.get('/api/transactions', async (c) => {
+  await runAutoSubscriptions();
+  await runAutoSettlements();
+  const view = c.req.query('view') ?? 'monthly';
+  const today = getTodayJST();
+  const dateParam = c.req.query('date') ?? today;
+  const anchorDate = DATE_RE.test(dateParam) ? dateParam : today;
+
+  let start = anchorDate;
+  let end = anchorDate;
+  if (view === 'weekly') {
+    const range = getSundayWeekRange(anchorDate);
+    start = range.start;
+    end = range.end;
+  } else if (view === 'monthly') {
+    const ym = anchorDate.slice(0, 7);
+    const range = getMonthRange(ym);
+    start = range.start;
+    end = range.end;
+  }
+
+  const [allocated, incRes, adjRes] = await Promise.all([
+    getAllAllocatedExpenses(),
+    pool.query(
+      `SELECT id, category, name, amount, date, planned_salary_id, memo, created_at
+       FROM incomes
+       WHERE date >= $1 AND date <= $2
+       ORDER BY date DESC, id DESC`,
+      [start, end]
+    ),
+    pool.query(
+      `SELECT id, date, expected_balance, actual_balance, delta, note, created_at
+       FROM balance_adjustments
+       WHERE date >= $1 AND date <= $2
+       ORDER BY date DESC, id DESC`,
+      [start, end]
+    ),
+  ]);
+
+  const expenses = allocated.expenses.filter((e) => e.date >= start && e.date <= end);
+  const settlements = allocated.settlements.filter(
+    (s) => s.settlementDate >= start && s.settlementDate <= end
+  );
+  const incomes = incRes.rows.map(mapIncome);
+  const adjustments = adjRes.rows.map(mapAdjustment);
+
+  const bySource: Record<ExpenseSource, number> = { cash: 0, smbc: 0, jcb: 0, view: 0 };
+  let totalExpense = 0;
+  for (const e of expenses) {
+    bySource[e.source] += e.amount;
+    totalExpense += e.amount;
+  }
+
+  let salaryIncome = 0;
+  let extraIncome = 0;
+  for (const inc of incomes) {
+    if (inc.category === 'salary') salaryIncome += inc.amount;
+    else extraIncome += inc.amount;
+  }
+
+  // Daily chart buckets inside [start, end]
+  const dailyMap = new Map<string, { date: string; expense: number; income: number }>();
+  for (const e of expenses) {
+    const entry = dailyMap.get(e.date) ?? { date: e.date, expense: 0, income: 0 };
+    entry.expense += e.amount;
+    dailyMap.set(e.date, entry);
+  }
+  for (const inc of incomes) {
+    const entry = dailyMap.get(inc.date) ?? { date: inc.date, expense: 0, income: 0 };
+    entry.income += inc.amount;
+    dailyMap.set(inc.date, entry);
+  }
+
+  return c.json({
+    view,
+    start,
+    end,
+    summary: {
+      totalExpense,
+      bySource,
+      salaryIncome,
+      extraIncome,
+      totalIncome: salaryIncome + extraIncome,
+      net: salaryIncome + extraIncome - totalExpense,
+    },
+    dailyTotals: Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
+    expenses,
+    incomes,
+    settlements,
+    adjustments,
+  });
+});
+
+// Expenses CRUD
+app.post('/api/expenses', async (c) => {
+  const body = await c.req.json();
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const amount = Math.round(Number(body.amount));
+  const source = body.source;
+  const date = typeof body.date === 'string' && DATE_RE.test(body.date) ? body.date : getTodayJST();
+  const memo = typeof body.memo === 'string' && body.memo.trim() ? body.memo.trim() : null;
+
+  if (!name) return c.json({ error: '項目名を入力してください' }, 400);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: '金額は1円以上で入力してください' }, 400);
+  }
+  if (!isValidExpenseSource(source)) {
+    return c.json({ error: '財源が不正です' }, 400);
+  }
+
+  let dueDate: string | null = null;
+  if (source !== 'cash') {
+    if (typeof body.dueDate === 'string' && DATE_RE.test(body.dueDate)) {
+      dueDate = body.dueDate;
+    } else {
+      dueDate = calculateCardDueDate(source, date);
+    }
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO expenses (name, amount, source, date, due_date, memo)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING id, name, amount, source, date, due_date, memo, created_at`,
+    [name, amount, source, date, dueDate, memo]
+  );
+
+  // Remember last used expense source for fast next input
+  await pool.query(
+    `UPDATE app_settings SET default_expense_source = $1, updated_at = NOW() WHERE id = 1`,
+    [source]
+  );
+
+  await runAutoSettlements();
+
+  return c.json({ expense: rows[0] }, 201);
+});
+
+app.patch('/api/expenses/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+
+  const body = await c.req.json();
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const amount = Math.round(Number(body.amount));
+  const source = body.source;
+  const date = typeof body.date === 'string' && DATE_RE.test(body.date) ? body.date : getTodayJST();
+  const memo = typeof body.memo === 'string' && body.memo.trim() ? body.memo.trim() : null;
+
+  if (!name) return c.json({ error: '項目名を入力してください' }, 400);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: '金額は1円以上で入力してください' }, 400);
+  }
+  if (!isValidExpenseSource(source)) {
+    return c.json({ error: '財源が不正です' }, 400);
+  }
+
+  let dueDate: string | null = null;
+  if (source !== 'cash') {
+    if (typeof body.dueDate === 'string' && DATE_RE.test(body.dueDate)) {
+      dueDate = body.dueDate;
+    } else {
+      dueDate = calculateCardDueDate(source, date);
+    }
+  }
+
+  const { rows } = await pool.query(
+    `UPDATE expenses
+     SET name = $1, amount = $2, source = $3, date = $4, due_date = $5, memo = $6
+     WHERE id = $7
+     RETURNING id, name, amount, source, date, due_date, memo, created_at`,
+    [name, amount, source, date, dueDate, memo, id]
+  );
+  if (rows.length === 0) return c.json({ error: 'Not found' }, 404);
+
+  await runAutoSettlements();
+  return c.json({ expense: rows[0] });
+});
+
+app.delete('/api/expenses/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+  const { rowCount } = await pool.query('DELETE FROM expenses WHERE id = $1', [id]);
+  if (!rowCount) return c.json({ error: 'Not found' }, 404);
+  return c.json({ deleted: true });
+});
+
+// Incomes CRUD (salary / extra -> both add to unified cash pool)
+app.post('/api/incomes', async (c) => {
+  const body = await c.req.json();
+  const category = body.category;
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const amount = Math.round(Number(body.amount));
+  const date = typeof body.date === 'string' && DATE_RE.test(body.date) ? body.date : getTodayJST();
+  const memo = typeof body.memo === 'string' && body.memo.trim() ? body.memo.trim() : null;
+
+  if (!isValidIncomeCategory(category)) {
+    return c.json({ error: '収入枠は給料または臨時収入を選択してください' }, 400);
+  }
+  if (!name) return c.json({ error: '名前を入力してください' }, 400);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: '金額は1円以上で入力してください' }, 400);
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO incomes (category, name, amount, date, memo)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, category, name, amount, date, planned_salary_id, memo, created_at`,
+    [category, name, amount, date, memo]
+  );
+
+  return c.json({ income: mapIncome(rows[0]) }, 201);
+});
+
+app.patch('/api/incomes/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+
+  const body = await c.req.json();
+  const category = body.category;
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const amount = Math.round(Number(body.amount));
+  const date = typeof body.date === 'string' && DATE_RE.test(body.date) ? body.date : getTodayJST();
+  const memo = typeof body.memo === 'string' && body.memo.trim() ? body.memo.trim() : null;
+
+  if (!isValidIncomeCategory(category)) return c.json({ error: '収入枠が不正です' }, 400);
+  if (!name) return c.json({ error: '名前を入力してください' }, 400);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: '金額は1円以上で入力してください' }, 400);
+  }
+
+  const { rows } = await pool.query(
+    `UPDATE incomes
+     SET category = $1, name = $2, amount = $3, date = $4, memo = $5
+     WHERE id = $6
+     RETURNING id, category, name, amount, date, planned_salary_id, memo, created_at`,
+    [category, name, amount, date, memo, id]
+  );
+  if (rows.length === 0) return c.json({ error: 'Not found' }, 404);
+  return c.json({ income: mapIncome(rows[0]) });
+});
+
+app.delete('/api/incomes/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // If linked to a confirmed planned salary, revert planned salary back to 'planned'
+    await client.query(
+      `UPDATE planned_salaries
+       SET status = 'planned', confirmed_income_id = NULL
+       WHERE confirmed_income_id = $1`,
+      [id]
+    );
+    const { rowCount } = await client.query('DELETE FROM incomes WHERE id = $1', [id]);
+    await client.query('COMMIT');
+    if (!rowCount) return c.json({ error: 'Not found' }, 404);
+    return c.json({ deleted: true });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+});
+
+// Planned salaries (monthly, multiple, label + hourlyRate * hours + extraAllowance)
+app.get('/api/planned-salaries', async (c) => {
+  const ym = c.req.query('yearMonth');
+  if (ym && YM_RE.test(ym)) {
+    const { rows } = await pool.query(
+      `SELECT ps.id, ps.year_month, ps.label, ps.hourly_rate, ps.hours, ps.extra_allowance,
+              ps.status, ps.confirmed_income_id, ps.created_at,
+              i.amount AS confirmed_amount, i.date AS confirmed_date
+       FROM planned_salaries ps
+       LEFT JOIN incomes i ON i.id = ps.confirmed_income_id
+       WHERE ps.year_month = $1
+       ORDER BY ps.status ASC, ps.id ASC`,
+      [ym]
+    );
+    return c.json({ plannedSalaries: rows.map(mapPlannedSalary) });
+  }
+  const { rows } = await pool.query(
+    `SELECT ps.id, ps.year_month, ps.label, ps.hourly_rate, ps.hours, ps.extra_allowance,
+            ps.status, ps.confirmed_income_id, ps.created_at,
+            i.amount AS confirmed_amount, i.date AS confirmed_date
+     FROM planned_salaries ps
+     LEFT JOIN incomes i ON i.id = ps.confirmed_income_id
+     ORDER BY ps.year_month DESC, ps.status ASC, ps.id ASC`
+  );
+  return c.json({ plannedSalaries: rows.map(mapPlannedSalary) });
+});
+
+app.post('/api/planned-salaries', async (c) => {
+  const body = await c.req.json();
+  const yearMonth =
+    typeof body.yearMonth === 'string' && YM_RE.test(body.yearMonth)
+      ? body.yearMonth
+      : getTodayJST().slice(0, 7);
+  const label = typeof body.label === 'string' ? body.label.trim() : '';
+  const hourlyRate = Math.round(Number(body.hourlyRate));
+  const hours = Number(body.hours);
+  const extraAllowance = Math.round(Number(body.extraAllowance ?? 0));
+
+  if (!label) return c.json({ error: 'ラベルを入力してください' }, 400);
+  if (!Number.isFinite(hourlyRate) || hourlyRate < 0) {
+    return c.json({ error: '時給は0円以上で入力してください' }, 400);
+  }
+  if (!Number.isFinite(hours) || hours < 0) {
+    return c.json({ error: '時間は0以上で入力してください' }, 400);
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO planned_salaries (year_month, label, hourly_rate, hours, extra_allowance)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, year_month, label, hourly_rate, hours, extra_allowance, status, confirmed_income_id, created_at`,
+    [yearMonth, label, hourlyRate, hours, Number.isFinite(extraAllowance) ? extraAllowance : 0]
+  );
+
+  return c.json({ plannedSalary: mapPlannedSalary(rows[0]) }, 201);
+});
+
+app.patch('/api/planned-salaries/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+
+  const body = await c.req.json();
+  const label = typeof body.label === 'string' ? body.label.trim() : '';
+  const hourlyRate = Math.round(Number(body.hourlyRate));
+  const hours = Number(body.hours);
+  const extraAllowance = Math.round(Number(body.extraAllowance ?? 0));
+  const yearMonth = typeof body.yearMonth === 'string' && YM_RE.test(body.yearMonth) ? body.yearMonth : null;
+
+  if (!label) return c.json({ error: 'ラベルを入力してください' }, 400);
+  if (!Number.isFinite(hourlyRate) || hourlyRate < 0) return c.json({ error: '時給が不正です' }, 400);
+  if (!Number.isFinite(hours) || hours < 0) return c.json({ error: '時間が不正です' }, 400);
+
+  const { rows } = await pool.query(
+    `UPDATE planned_salaries
+     SET label = $1,
+         hourly_rate = $2,
+         hours = $3,
+         extra_allowance = $4,
+         year_month = COALESCE($5, year_month)
+     WHERE id = $6
+     RETURNING id, year_month, label, hourly_rate, hours, extra_allowance, status, confirmed_income_id, created_at`,
+    [label, hourlyRate, hours, Number.isFinite(extraAllowance) ? extraAllowance : 0, yearMonth, id]
+  );
+  if (rows.length === 0) return c.json({ error: 'Not found' }, 404);
+  return c.json({ plannedSalary: mapPlannedSalary(rows[0]) });
+});
+
+app.delete('/api/planned-salaries/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+  const { rowCount } = await pool.query('DELETE FROM planned_salaries WHERE id = $1', [id]);
+  if (!rowCount) return c.json({ error: 'Not found' }, 404);
+  return c.json({ deleted: true });
+});
+
+// Confirm a planned salary -> creates an actual 'salary' income into the unified cash pool
+app.post('/api/planned-salaries/:id/confirm', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+
+  const body = await c.req.json().catch(() => ({}));
+  const date =
+    typeof body.date === 'string' && DATE_RE.test(body.date) ? body.date : getTodayJST();
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT id, year_month, label, hourly_rate, hours, extra_allowance, status, confirmed_income_id, created_at
+       FROM planned_salaries
+       WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
+      return c.json({ error: 'Not found' }, 404);
+    }
+
+    const ps = mapPlannedSalary(rows[0]);
+    if (ps.status === 'confirmed') {
+      await client.query('ROLLBACK');
+      return c.json({ error: 'すでに確定済みです' }, 400);
+    }
+
+    const actualAmount =
+      body.actualAmount !== undefined
+        ? Math.round(Number(body.actualAmount))
+        : ps.estimatedAmount;
+    if (!Number.isFinite(actualAmount) || actualAmount <= 0) {
+      await client.query('ROLLBACK');
+      return c.json({ error: '確定金額は1円以上で入力してください' }, 400);
+    }
+
+    const incomeName =
+      typeof body.name === 'string' && body.name.trim() ? body.name.trim() : ps.label;
+
+    const incRes = await client.query(
+      `INSERT INTO incomes (category, name, amount, date, planned_salary_id, memo)
+       VALUES ('salary', $1, $2, $3, $4, $5)
+       RETURNING id, category, name, amount, date, planned_salary_id, memo, created_at`,
+      [
+        incomeName,
+        actualAmount,
+        date,
+        ps.id,
+        `${ps.yearMonth} 予定給料確定 (${ps.hourlyRate.toLocaleString()}円 × ${ps.hours}h)`,
+      ]
+    );
+
+    const income = mapIncome(incRes.rows[0]);
+
+    await client.query(
+      `UPDATE planned_salaries SET status = 'confirmed', confirmed_income_id = $1 WHERE id = $2`,
+      [income.id, ps.id]
+    );
+
+    await client.query('COMMIT');
+    return c.json({ income, confirmed: true }, 201);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+});
+
+// Copy planned salary templates (labels & hourly rates) from previous month
+app.post('/api/planned-salaries/copy-prev', async (c) => {
+  const body = await c.req.json();
+  const targetYm = typeof body.yearMonth === 'string' && YM_RE.test(body.yearMonth) ? body.yearMonth : '';
+  if (!targetYm) return c.json({ error: '年月が不正です' }, 400);
+
+  const [y, m] = targetYm.split('-').map(Number);
+  const prevY = m === 1 ? y - 1 : y;
+  const prevM = m === 1 ? 12 : m - 1;
+  const prevYm = `${String(prevY).padStart(4, '0')}-${String(prevM).padStart(2, '0')}`;
+  const keepHours = Boolean(body.keepHours);
+
+  const { rows: prevRows } = await pool.query(
+    `SELECT label, hourly_rate, hours, extra_allowance
+     FROM planned_salaries
+     WHERE year_month = $1
+     ORDER BY id ASC`,
+    [prevYm]
+  );
+
+  if (prevRows.length === 0) {
+    return c.json({ error: `${prevYm} にコピー元の予定給料がありません` }, 404);
+  }
+
+  const created = [];
+  for (const r of prevRows) {
+    const ins = await pool.query(
+      `INSERT INTO planned_salaries (year_month, label, hourly_rate, hours, extra_allowance)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, year_month, label, hourly_rate, hours, extra_allowance, status, confirmed_income_id, created_at`,
+      [targetYm, r.label, r.hourly_rate, keepHours ? r.hours : 0, keepHours ? r.extra_allowance : 0]
+    );
+    created.push(mapPlannedSalary(ins.rows[0]));
+  }
+
+  return c.json({ copied: created }, 201);
+});
+
+// Card Settlements (manual full / manual partial / list / undo)
+app.get('/api/settlements', async (c) => {
+  const { rows } = await pool.query(
+    `SELECT id, card_source, amount, settlement_date, mode, note, created_at
+     FROM card_settlements
+     ORDER BY settlement_date DESC, id DESC
+     LIMIT 100`
+  );
+  return c.json({ settlements: rows.map(mapSettlement) });
+});
+
+app.post('/api/settlements', async (c) => {
+  const body = await c.req.json();
+  const cardSource = body.cardSource;
+  if (!isValidCardSource(cardSource)) {
+    return c.json({ error: 'カード種別が不正です' }, 400);
+  }
+
+  const allocated = await getAllAllocatedExpenses();
+  const currentHold = allocated.totalUnsettledByCard[cardSource];
+
+  if (currentHold <= 0) {
+    return c.json({ error: 'このカードの未引落残高はありません' }, 400);
+  }
+
+  const requestedAmount =
+    body.amount !== undefined && body.amount !== null && body.amount !== ''
+      ? Math.round(Number(body.amount))
+      : currentHold;
+
+  if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+    return c.json({ error: '精算金額は1円以上で入力してください' }, 400);
+  }
+  if (requestedAmount > currentHold) {
+    return c.json(
+      { error: `未引落残高（¥${currentHold.toLocaleString()}）を超える金額は精算できません` },
+      400
+    );
+  }
+
+  const settlementDate =
+    typeof body.settlementDate === 'string' && DATE_RE.test(body.settlementDate)
+      ? body.settlementDate
+      : getTodayJST();
+  const mode = requestedAmount === currentHold ? 'manual_full' : 'manual_partial';
+  const note =
+    typeof body.note === 'string' && body.note.trim()
+      ? body.note.trim()
+      : mode === 'manual_full'
+        ? '手動全額精算'
+        : '手動金額指定精算';
+
+  const { rows } = await pool.query(
+    `INSERT INTO card_settlements (card_source, amount, settlement_date, mode, note)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, card_source, amount, settlement_date, mode, note, created_at`,
+    [cardSource, requestedAmount, settlementDate, mode, note]
+  );
+
+  return c.json({ settlement: mapSettlement(rows[0]) }, 201);
+});
+
+app.delete('/api/settlements/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+  const { rowCount } = await pool.query('DELETE FROM card_settlements WHERE id = $1', [id]);
+  if (!rowCount) return c.json({ error: 'Not found' }, 404);
+  return c.json({ deleted: true });
+});
+
+// Balance reconciliation (棚卸し・残高合わせ)
+app.post('/api/reconcile', async (c) => {
+  const body = await c.req.json();
+  const actualBalance = Math.round(Number(body.actualBalance));
+  if (!Number.isFinite(actualBalance)) {
+    return c.json({ error: '実際の残高を数値で入力してください' }, 400);
+  }
+  const date =
+    typeof body.date === 'string' && DATE_RE.test(body.date) ? body.date : getTodayJST();
+  const note =
+    typeof body.note === 'string' && body.note.trim() ? body.note.trim() : '残高合わせ（棚卸し）';
+
+  await runAutoSettlements();
+  const expectedBalance = await computeCurrentCashPool();
+  const delta = actualBalance - expectedBalance;
+
+  if (delta === 0) {
+    return c.json({ message: '残高はすでに一致しています', delta: 0, adjustment: null });
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO balance_adjustments (date, expected_balance, actual_balance, delta, note)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, date, expected_balance, actual_balance, delta, note, created_at`,
+    [date, expectedBalance, actualBalance, delta, note]
+  );
+
+  return c.json({ adjustment: mapAdjustment(rows[0]), delta }, 201);
+});
+
+app.get('/api/adjustments', async (c) => {
+  const { rows } = await pool.query(
+    `SELECT id, date, expected_balance, actual_balance, delta, note, created_at
+     FROM balance_adjustments
+     ORDER BY date DESC, id DESC
+     LIMIT 50`
+  );
+  return c.json({ adjustments: rows.map(mapAdjustment) });
+});
+
+app.delete('/api/adjustments/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+  const { rowCount } = await pool.query('DELETE FROM balance_adjustments WHERE id = $1', [id]);
+  if (!rowCount) return c.json({ error: 'Not found' }, 404);
+  return c.json({ deleted: true });
+});
+
+// Settings
+app.get('/api/settings', async (c) => {
+  const settings = await getSettings();
+  return c.json({ settings });
+});
+
+app.patch('/api/settings', async (c) => {
+  const body = await c.req.json();
+  const current = await getSettings();
+
+  const initialCashPool =
+    body.initialCashPool !== undefined ? Math.round(Number(body.initialCashPool)) : current.initialCashPool;
+  const safetyBuffer =
+    body.safetyBuffer !== undefined ? Math.max(0, Math.round(Number(body.safetyBuffer))) : current.safetyBuffer;
+  const autoSettleCards =
+    body.autoSettleCards !== undefined ? Boolean(body.autoSettleCards) : current.autoSettleCards;
+  const defaultExpenseSource = isValidExpenseSource(body.defaultExpenseSource)
+    ? body.defaultExpenseSource
+    : current.defaultExpenseSource;
+
+  if (!Number.isFinite(initialCashPool) || !Number.isFinite(safetyBuffer)) {
+    return c.json({ error: '金額設定が不正です' }, 400);
+  }
+
+  await pool.query(
+    `UPDATE app_settings
+     SET initial_cash_pool = $1,
+         safety_buffer = $2,
+         auto_settle_cards = $3,
+         default_expense_source = $4,
+         updated_at = NOW()
+     WHERE id = 1`,
+    [initialCashPool, safetyBuffer, autoSettleCards, defaultExpenseSource]
+  );
+
+  const settings = await getSettings();
+  return c.json({ settings });
+});
+
+// Quick presets
+app.get('/api/presets', async (c) => {
+  const { rows } = await pool.query(
+    `SELECT id, kind, name, amount, source, sort_order
+     FROM quick_presets
+     ORDER BY sort_order ASC, id ASC`
+  );
+  return c.json({
+    presets: rows.map((r) => ({
+      id: r.id,
+      kind: r.kind,
+      name: r.name,
+      amount: r.amount !== null ? Number(r.amount) : null,
+      source: r.source,
+      sortOrder: Number(r.sort_order),
+    })),
+  });
+});
+
+app.post('/api/presets', async (c) => {
+  const body = await c.req.json();
+  const kind = body.kind === 'income' ? 'income' : 'expense';
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const amount =
+    body.amount !== undefined && body.amount !== null && body.amount !== ''
+      ? Math.round(Number(body.amount))
+      : null;
+  const source = typeof body.source === 'string' ? body.source : kind === 'expense' ? 'smbc' : 'salary';
+
+  if (!name) return c.json({ error: 'プリセット名を入力してください' }, 400);
+  if (amount !== null && (!Number.isFinite(amount) || amount <= 0)) {
+    return c.json({ error: '金額が不正です' }, 400);
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO quick_presets (kind, name, amount, source)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id, kind, name, amount, source, sort_order`,
+    [kind, name, amount, source]
+  );
+
+  const r = rows[0];
+  return c.json(
+    {
+      preset: {
+        id: r.id,
+        kind: r.kind,
+        name: r.name,
+        amount: r.amount !== null ? Number(r.amount) : null,
+        source: r.source,
+        sortOrder: Number(r.sort_order),
+      },
+    },
+    201
+  );
+});
+
+app.delete('/api/presets/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+  await pool.query('DELETE FROM quick_presets WHERE id = $1', [id]);
+  return c.json({ deleted: true });
+});
+
+// Subscriptions (月額 / 年額 + 一括登録)
+app.get('/api/subscriptions', async (c) => {
+  const today = getTodayJST();
+  await runAutoSubscriptions(today);
+  await runAutoSettlements(today);
+  const subscriptions = await listSubscriptions(today);
+  return c.json({
+    today,
+    currentYearMonth: today.slice(0, 7),
+    subscriptions,
+  });
+});
+
+app.post('/api/subscriptions/bulk', async (c) => {
+  const body = await c.req.json();
+  const rawItems = Array.isArray(body.items) ? body.items : [];
+  if (rawItems.length === 0) {
+    return c.json({ error: '1件以上のサブスクを入力してください' }, 400);
+  }
+
+  const today = getTodayJST();
+  const currentYearMonth = today.slice(0, 7);
+  const [cy, cm] = currentYearMonth.split('-').map(Number);
+  const nextYearMonth = `${String(cm === 12 ? cy + 1 : cy).padStart(4, '0')}-${String(
+    cm === 12 ? 1 : cm + 1
+  ).padStart(2, '0')}`;
+  const applyCurrentMonth = body.applyCurrentMonth !== false;
+  const startYearMonth = applyCurrentMonth ? currentYearMonth : nextYearMonth;
+
+  const validated: Array<{
+    name: string;
+    amount: number;
+    cycle: 'monthly' | 'yearly';
+    billingMonth: number | null;
+    source: ExpenseSource;
+    memo: string | null;
+  }> = [];
+
+  for (let idx = 0; idx < rawItems.length; idx++) {
+    const item = rawItems[idx];
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    const amount = Math.round(Number(item.amount));
+    const cycle = item.cycle === 'yearly' ? 'yearly' : 'monthly';
+    const source = item.source;
+    const memo = typeof item.memo === 'string' && item.memo.trim() ? item.memo.trim() : null;
+
+    if (!name) {
+      return c.json({ error: `${idx + 1}行目: サービス名を入力してください` }, 400);
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return c.json({ error: `${idx + 1}行目（${name}）: 金額は1円以上で入力してください` }, 400);
+    }
+    if (!isValidExpenseSource(source)) {
+      return c.json({ error: `${idx + 1}行目（${name}）: 財源が不正です` }, 400);
+    }
+
+    let billingMonth: number | null = null;
+    if (cycle === 'yearly') {
+      const bm = Math.round(Number(item.billingMonth));
+      if (!Number.isInteger(bm) || bm < 1 || bm > 12) {
+        return c.json(
+          { error: `${idx + 1}行目（${name}）: 年ごとの場合は請求月（1〜12月）を指定してください` },
+          400
+        );
+      }
+      billingMonth = bm;
+    }
+
+    validated.push({ name, amount, cycle, billingMonth, source, memo });
+  }
+
+  const client = await pool.connect();
+  const insertedIds: number[] = [];
+  try {
+    await client.query('BEGIN');
+    for (const item of validated) {
+      const { rows } = await client.query<{ id: number }>(
+        `INSERT INTO subscriptions (name, amount, cycle, billing_month, source, active, start_year_month, memo)
+         VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)
+         RETURNING id`,
+        [item.name, item.amount, item.cycle, item.billingMonth, item.source, startYearMonth, item.memo]
+      );
+      insertedIds.push(rows[0].id);
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  const postedCount = await runAutoSubscriptions(today);
+  await runAutoSettlements(today);
+  const subscriptions = await listSubscriptions(today);
+
+  return c.json(
+    {
+      createdCount: insertedIds.length,
+      postedCount,
+      subscriptions,
+    },
+    201
+  );
+});
+
+app.patch('/api/subscriptions/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+
+  const body = await c.req.json();
+  const existingRes = await pool.query(
+    `SELECT id, name, amount, cycle, billing_month, source, active, start_year_month, memo
+     FROM subscriptions WHERE id = $1`,
+    [id]
+  );
+  if (existingRes.rows.length === 0) return c.json({ error: 'Not found' }, 404);
+  const cur = existingRes.rows[0];
+
+  const name = typeof body.name === 'string' ? body.name.trim() : cur.name;
+  const amount = body.amount !== undefined ? Math.round(Number(body.amount)) : Number(cur.amount);
+  const cycle: 'monthly' | 'yearly' =
+    body.cycle === 'yearly' ? 'yearly' : body.cycle === 'monthly' ? 'monthly' : cur.cycle;
+  const source: ExpenseSource = isValidExpenseSource(body.source) ? body.source : cur.source;
+  const active = body.active !== undefined ? Boolean(body.active) : Boolean(cur.active);
+  const memo =
+    body.memo !== undefined
+      ? typeof body.memo === 'string' && body.memo.trim()
+        ? body.memo.trim()
+        : null
+      : cur.memo;
+
+  let billingMonth: number | null = null;
+  if (cycle === 'yearly') {
+    const bm =
+      body.billingMonth !== undefined ? Math.round(Number(body.billingMonth)) : Number(cur.billing_month);
+    if (!Number.isInteger(bm) || bm < 1 || bm > 12) {
+      return c.json({ error: '年ごとの場合は請求月（1〜12月）を指定してください' }, 400);
+    }
+    billingMonth = bm;
+  }
+
+  if (!name) return c.json({ error: 'サービス名を入力してください' }, 400);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: '金額は1円以上で入力してください' }, 400);
+  }
+
+  const today = getTodayJST();
+  const currentYearMonth = today.slice(0, 7);
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      `UPDATE subscriptions
+       SET name = $1, amount = $2, cycle = $3, billing_month = $4, source = $5, active = $6, memo = $7
+       WHERE id = $8`,
+      [name, amount, cycle, billingMonth, source, active, memo, id]
+    );
+
+    // Only update current month's already-posted expense when explicitly requested
+    // Default (false) preserves all existing history and applies changes from the next billing cycle
+    if (body.syncCurrentMonth === true) {
+      const runRes = await client.query<{ expense_id: number | null }>(
+        `SELECT expense_id FROM subscription_runs
+         WHERE subscription_id = $1 AND billing_year_month = $2`,
+        [id, currentYearMonth]
+      );
+      const expenseId = runRes.rows[0]?.expense_id;
+      if (expenseId) {
+        const dueDate =
+          source === 'cash' ? null : getSubscriptionCardDueDate(source, currentYearMonth);
+        const memoText = memo
+          ? `サブスク (${cycle === 'yearly' ? '年額' : '月額'}) / ${memo}`
+          : `サブスク (${cycle === 'yearly' ? '年額' : '月額'})`;
+        await client.query(
+          `UPDATE expenses
+           SET name = $1, amount = $2, source = $3, due_date = $4, memo = $5
+           WHERE id = $6`,
+          [name, amount, source, dueDate, memoText, expenseId]
+        );
+      }
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  if (active) {
+    await runAutoSubscriptions(today);
+  }
+  await runAutoSettlements(today);
+  const subscriptions = await listSubscriptions(today);
+  return c.json({ subscriptions });
+});
+
+app.delete('/api/subscriptions/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+  const deleteThisMonthExpense = c.req.query('deleteCurrentMonthExpense') === 'true';
+  const currentYearMonth = getTodayJST().slice(0, 7);
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (deleteThisMonthExpense) {
+      const runRes = await client.query<{ expense_id: number | null }>(
+        `SELECT expense_id FROM subscription_runs
+         WHERE subscription_id = $1 AND billing_year_month = $2`,
+        [id, currentYearMonth]
+      );
+      const expenseId = runRes.rows[0]?.expense_id;
+      if (expenseId) {
+        await client.query('DELETE FROM expenses WHERE id = $1', [expenseId]);
+      }
+    }
+    const { rowCount } = await client.query('DELETE FROM subscriptions WHERE id = $1', [id]);
+    await client.query('COMMIT');
+    if (!rowCount) return c.json({ error: 'Not found' }, 404);
+    return c.json({ deleted: true });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+});
+
+// Data export (JSON / CSV)
+app.get('/api/export', async (c) => {
+  const format = c.req.query('format') ?? 'json';
+  const [settings, allocated, incRes, psRes, adjRes, subscriptions] = await Promise.all([
+    getSettings(),
+    getAllAllocatedExpenses(),
+    pool.query('SELECT id, category, name, amount, date, planned_salary_id, memo, created_at FROM incomes ORDER BY date DESC, id DESC'),
+    pool.query('SELECT id, year_month, label, hourly_rate, hours, extra_allowance, status, confirmed_income_id, created_at FROM planned_salaries ORDER BY year_month DESC, id ASC'),
+    pool.query('SELECT id, date, expected_balance, actual_balance, delta, note, created_at FROM balance_adjustments ORDER BY date DESC, id DESC'),
+    listSubscriptions(),
+  ]);
+
+  const incomes = incRes.rows.map(mapIncome);
+  const plannedSalaries = psRes.rows.map(mapPlannedSalary);
+  const adjustments = adjRes.rows.map(mapAdjustment);
+
+  if (format === 'csv') {
+    const lines = [
+      ['type', 'date', 'name', 'amount', 'source_or_category', 'due_date', 'memo'].join(','),
+    ];
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    for (const e of allocated.expenses) {
+      lines.push([esc('expense'), esc(e.date), esc(e.name), e.amount, esc(e.source), esc(e.dueDate ?? ''), esc(e.memo ?? '')].join(','));
+    }
+    for (const i of incomes) {
+      lines.push([esc('income'), esc(i.date), esc(i.name), i.amount, esc(i.category), esc(''), esc(i.memo ?? '')].join(','));
+    }
+    c.header('Content-Type', 'text/csv; charset=utf-8');
+    c.header('Content-Disposition', `attachment; filename="budget-book-${getTodayJST()}.csv"`);
+    return c.body('\uFEFF' + lines.join('\n'));
+  }
+
+  c.header('Content-Type', 'application/json; charset=utf-8');
+  c.header('Content-Disposition', `attachment; filename="budget-book-${getTodayJST()}.json"`);
+  return c.json({
+    exportedAt: new Date().toISOString(),
+    settings,
+    expenses: allocated.expenses,
+    incomes,
+    plannedSalaries,
+    settlements: allocated.settlements,
+    adjustments,
+    subscriptions,
+  });
+});
+
+// Unknown API routes return JSON 404
+app.all('/api/*', (c) => c.json({ error: 'API endpoint not found' }, 404));
+
+app.onError((err, c) => {
+  console.error('[budget-book] Request error:', err);
+  return c.json({ error: err.message || 'Internal Server Error' }, 500);
+});
+
+// Serve static SPA in production when dist/client exists
+const clientDistDir = path.resolve(process.cwd(), 'dist/client');
+if (fs.existsSync(clientDistDir)) {
+  app.use('/*', serveStatic({ root: './dist/client' }));
+  app.get('*', (c) => {
+    const html = fs.readFileSync(path.join(clientDistDir, 'index.html'), 'utf-8');
+    return c.html(html);
+  });
+}
+
+const port = Number(process.env.PORT ?? 3003);
+const hostname = process.env.HOST ?? '0.0.0.0';
+
+async function main() {
+  await initDb();
+  console.log(`[budget-book] Database initialized`);
+  serve(
+    {
+      fetch: app.fetch,
+      port,
+      hostname,
+    },
+    (info) => {
+      console.log(`[budget-book] Listening on http://${info.address}:${info.port}`);
+    }
+  );
+}
+
+main().catch((err) => {
+  console.error('[budget-book] Fatal startup error:', err);
+  process.exit(1);
+});
