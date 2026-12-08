@@ -256,7 +256,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-lg rounded-t-3xl sm:rounded-2xl bg-white border border-neutral-200 shadow-xl max-h-[calc(92dvh-env(safe-area-inset-top))] overflow-y-auto safe-bottom">
+      <div className="w-full max-w-lg rounded-t-3xl sm:rounded-2xl bg-white border border-neutral-200 shadow-xl max-h-[calc(92dvh-env(safe-area-inset-top))] overflow-y-auto overscroll-contain safe-bottom">
         {/* Header */}
         <div className="sticky top-0 z-10 bg-white/95 backdrop-blur px-5 pt-3 pb-3 border-b border-neutral-100">
           <div className="w-10 h-1 rounded-full bg-neutral-200 mx-auto mb-3 sm:hidden" />

@@ -119,12 +119,17 @@ export async function initDb(): Promise<void> {
         amount BIGINT NOT NULL CHECK (amount > 0),
         cycle TEXT NOT NULL CHECK (cycle IN ('monthly', 'yearly')),
         billing_month INTEGER CHECK (billing_month IS NULL OR (billing_month >= 1 AND billing_month <= 12)),
+        billing_day INTEGER CHECK (billing_day IS NULL OR (billing_day >= 1 AND billing_day <= 31)),
         source TEXT NOT NULL CHECK (source IN ('cash', 'smbc', 'jcb', 'view')),
         active BOOLEAN NOT NULL DEFAULT TRUE,
         start_year_month TEXT NOT NULL CHECK (start_year_month ~ '^\\d{4}-\\d{2}$'),
         memo TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+
+      ALTER TABLE subscriptions
+        ADD COLUMN IF NOT EXISTS billing_day INTEGER
+        CHECK (billing_day IS NULL OR (billing_day >= 1 AND billing_day <= 31));
 
       CREATE TABLE IF NOT EXISTS subscription_runs (
         subscription_id INTEGER NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,

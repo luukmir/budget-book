@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { compress } from 'hono/compress';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import fs from 'node:fs';
@@ -22,6 +23,7 @@ import {
   calculateCardDueDate,
   getMonthRange,
   getSubscriptionCardDueDate,
+  getSubscriptionCashDebitDate,
   getSundayWeekRange,
   getTodayJST,
 } from '../shared/holidays.js';
@@ -36,6 +38,7 @@ import {
 dotenv.config();
 
 const app = new Hono();
+app.use('*', compress());
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const YM_RE = /^\d{4}-\d{2}$/;
@@ -792,6 +795,7 @@ app.post('/api/subscriptions/bulk', async (c) => {
     amount: number;
     cycle: 'monthly' | 'yearly';
     billingMonth: number | null;
+    billingDay: number | null;
     source: ExpenseSource;
     memo: string | null;
   }> = [];
@@ -826,7 +830,22 @@ app.post('/api/subscriptions/bulk', async (c) => {
       billingMonth = bm;
     }
 
-    validated.push({ name, amount, cycle, billingMonth, source, memo });
+    let billingDay: number | null = null;
+    if (source === 'cash') {
+      const bd =
+        item.billingDay !== undefined && item.billingDay !== null && item.billingDay !== ''
+          ? Math.round(Number(item.billingDay))
+          : 1;
+      if (!Number.isInteger(bd) || bd < 1 || bd > 31) {
+        return c.json(
+          { error: `${idx + 1}行目（${name}）: 現金払いの引き落とし日は1〜31日で指定してください` },
+          400
+        );
+      }
+      billingDay = bd;
+    }
+
+    validated.push({ name, amount, cycle, billingMonth, billingDay, source, memo });
   }
 
   const client = await pool.connect();
@@ -835,10 +854,19 @@ app.post('/api/subscriptions/bulk', async (c) => {
     await client.query('BEGIN');
     for (const item of validated) {
       const { rows } = await client.query<{ id: number }>(
-        `INSERT INTO subscriptions (name, amount, cycle, billing_month, source, active, start_year_month, memo)
-         VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)
+        `INSERT INTO subscriptions (name, amount, cycle, billing_month, billing_day, source, active, start_year_month, memo)
+         VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8)
          RETURNING id`,
-        [item.name, item.amount, item.cycle, item.billingMonth, item.source, startYearMonth, item.memo]
+        [
+          item.name,
+          item.amount,
+          item.cycle,
+          item.billingMonth,
+          item.billingDay,
+          item.source,
+          startYearMonth,
+          item.memo,
+        ]
       );
       insertedIds.push(rows[0].id);
     }
@@ -870,7 +898,7 @@ app.patch('/api/subscriptions/:id', async (c) => {
 
   const body = await c.req.json();
   const existingRes = await pool.query(
-    `SELECT id, name, amount, cycle, billing_month, source, active, start_year_month, memo
+    `SELECT id, name, amount, cycle, billing_month, billing_day, source, active, start_year_month, memo
      FROM subscriptions WHERE id = $1`,
     [id]
   );
@@ -900,6 +928,20 @@ app.patch('/api/subscriptions/:id', async (c) => {
     billingMonth = bm;
   }
 
+  let billingDay: number | null = null;
+  if (source === 'cash') {
+    const rawBd =
+      body.billingDay !== undefined && body.billingDay !== null && body.billingDay !== ''
+        ? Math.round(Number(body.billingDay))
+        : cur.billing_day !== null
+          ? Number(cur.billing_day)
+          : 1;
+    if (!Number.isInteger(rawBd) || rawBd < 1 || rawBd > 31) {
+      return c.json({ error: '現金払いの引き落とし日は1〜31日で指定してください' }, 400);
+    }
+    billingDay = rawBd;
+  }
+
   if (!name) return c.json({ error: 'サービス名を入力してください' }, 400);
   if (!Number.isFinite(amount) || amount <= 0) {
     return c.json({ error: '金額は1円以上で入力してください' }, 400);
@@ -907,15 +949,21 @@ app.patch('/api/subscriptions/:id', async (c) => {
 
   const today = getTodayJST();
   const currentYearMonth = today.slice(0, 7);
+  // When resuming a paused subscription, advance start_year_month so paused months are not backfilled
+  const startYearMonth =
+    !cur.active && active && cur.start_year_month < currentYearMonth
+      ? currentYearMonth
+      : cur.start_year_month;
 
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     await client.query(
       `UPDATE subscriptions
-       SET name = $1, amount = $2, cycle = $3, billing_month = $4, source = $5, active = $6, memo = $7
-       WHERE id = $8`,
-      [name, amount, cycle, billingMonth, source, active, memo, id]
+       SET name = $1, amount = $2, cycle = $3, billing_month = $4, billing_day = $5,
+           source = $6, active = $7, start_year_month = $8, memo = $9
+       WHERE id = $10`,
+      [name, amount, cycle, billingMonth, billingDay, source, active, startYearMonth, memo, id]
     );
 
     // Only update current month's already-posted expense when explicitly requested
@@ -928,17 +976,36 @@ app.patch('/api/subscriptions/:id', async (c) => {
       );
       const expenseId = runRes.rows[0]?.expense_id;
       if (expenseId) {
-        const dueDate =
-          source === 'cash' ? null : getSubscriptionCardDueDate(source, currentYearMonth);
         const memoText = memo
           ? `サブスク (${cycle === 'yearly' ? '年額' : '月額'}) / ${memo}`
           : `サブスク (${cycle === 'yearly' ? '年額' : '月額'})`;
-        await client.query(
-          `UPDATE expenses
-           SET name = $1, amount = $2, source = $3, due_date = $4, memo = $5
-           WHERE id = $6`,
-          [name, amount, source, dueDate, memoText, expenseId]
-        );
+
+        if (source === 'cash') {
+          const debitDate = getSubscriptionCashDebitDate(billingDay, currentYearMonth);
+          if (debitDate > today) {
+            // New cash debit date is still in the future: remove already-posted expense so it auto-deducts on debitDate
+            await client.query('DELETE FROM expenses WHERE id = $1', [expenseId]);
+            await client.query(
+              `DELETE FROM subscription_runs WHERE subscription_id = $1 AND billing_year_month = $2`,
+              [id, currentYearMonth]
+            );
+          } else {
+            await client.query(
+              `UPDATE expenses
+               SET name = $1, amount = $2, source = $3, date = $4, due_date = NULL, memo = $5
+               WHERE id = $6`,
+              [name, amount, source, debitDate, memoText, expenseId]
+            );
+          }
+        } else {
+          const dueDate = getSubscriptionCardDueDate(source, currentYearMonth);
+          await client.query(
+            `UPDATE expenses
+             SET name = $1, amount = $2, source = $3, date = $4, due_date = $5, memo = $6
+             WHERE id = $7`,
+            [name, amount, source, `${currentYearMonth}-01`, dueDate, memoText, expenseId]
+          );
+        }
       }
     }
 
@@ -1047,9 +1114,21 @@ app.onError((err, c) => {
 // Serve static SPA in production when dist/client exists
 const clientDistDir = path.resolve(process.cwd(), 'dist/client');
 if (fs.existsSync(clientDistDir)) {
+  const indexHtmlPath = path.join(clientDistDir, 'index.html');
+  const cachedIndexHtml = fs.existsSync(indexHtmlPath)
+    ? fs.readFileSync(indexHtmlPath, 'utf-8')
+    : null;
+
+  app.use('/assets/*', async (c, next) => {
+    await next();
+    if (c.res.status === 200) {
+      c.header('Cache-Control', 'public, max-age=31536000, immutable');
+    }
+  });
   app.use('/*', serveStatic({ root: './dist/client' }));
   app.get('*', (c) => {
-    const html = fs.readFileSync(path.join(clientDistDir, 'index.html'), 'utf-8');
+    const html = cachedIndexHtml ?? fs.readFileSync(indexHtmlPath, 'utf-8');
+    c.header('Cache-Control', 'no-cache');
     return c.html(html);
   });
 }

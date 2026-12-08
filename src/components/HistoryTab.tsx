@@ -15,7 +15,7 @@ import {
   type ExpenseSource,
   type Income,
 } from '../../shared/types';
-import { addDays } from '../../shared/holidays';
+import { addDays, getNextCardPaymentDate } from '../../shared/holidays';
 import { api, type TransactionsResponse } from '../lib/api';
 import { formatDateFull, formatDateShort, formatYearMonth, formatYen, shiftYearMonth } from '../lib/format';
 import type { EntryEditTarget } from './QuickEntryModal';
@@ -332,19 +332,28 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({ today, refreshKey, onEdi
                               >
                                 {SOURCE_LABELS[e.source]}
                               </span>
-                              {e.source !== 'cash' && e.dueDate && (
-                                <span
-                                  className={`text-[10px] px-1.5 py-0.5 rounded ${
-                                    e.isSettled
-                                      ? 'bg-neutral-100 text-neutral-500'
-                                      : 'bg-amber-50 text-amber-800'
-                                  }`}
-                                >
-                                  {e.isSettled
-                                    ? `精算済 (${formatDateShort(e.dueDate)})`
-                                    : `拘束中・引落 ${formatDateShort(e.dueDate)}`}
-                                </span>
-                              )}
+                              {e.source !== 'cash' && e.dueDate && (() => {
+                                const isNextHold =
+                                  !e.isSettled &&
+                                  e.dueDate <= getNextCardPaymentDate(e.source, today);
+                                return (
+                                  <span
+                                    className={`text-[10px] px-1.5 py-0.5 rounded ${
+                                      e.isSettled
+                                        ? 'bg-neutral-100 text-neutral-500'
+                                        : isNextHold
+                                          ? 'bg-amber-50 text-amber-800'
+                                          : 'bg-neutral-100 text-neutral-600'
+                                    }`}
+                                  >
+                                    {e.isSettled
+                                      ? `精算済 (${formatDateShort(e.dueDate)})`
+                                      : isNextHold
+                                        ? `拘束中・引落 ${formatDateShort(e.dueDate)}`
+                                        : `翌月以降・引落 ${formatDateShort(e.dueDate)}`}
+                                  </span>
+                                );
+                              })()}
                               {e.memo && (
                                 <span className="text-[10px] text-neutral-400 truncate max-w-[140px]">
                                   {e.memo}

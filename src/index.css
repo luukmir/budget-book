@@ -4,6 +4,8 @@
   html {
     font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", system-ui, sans-serif;
     -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    touch-action: manipulation;
     background-color: #f6f7f9;
     color: #111827;
   }
@@ -14,9 +16,16 @@
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
 
+  button,
+  nav {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
   input[type="date"] {
     min-width: 0;
     max-width: 100%;
+    min-height: 2.25rem;
     box-sizing: border-box;
     -webkit-appearance: none;
   }

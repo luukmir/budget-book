@@ -6,12 +6,16 @@ import {
   getJapaneseBankHolidays,
   getMonthRange,
   getSubscriptionCardDueDate,
+  getSubscriptionCashDebitDate,
   getSundayWeekRange,
 } from './holidays.js';
 import {
   allocateCardSettlements,
   checkCardDebitShortfall,
+  computeUpcomingCashDebits,
   getOverdueUnconfirmedSalaries,
+  getSubscriptionPostingDateIfDue,
+  summarizeCardHolds,
 } from '../server/accounting.js';
 
 describe('Japanese bank holidays & card due dates', () => {
@@ -208,5 +212,372 @@ describe('Japanese bank holidays & card due dates', () => {
     // Next month -> still notifies if forgotten
     const nextMonth = getOverdueUnconfirmedSalaries(sample, '2027-01-05');
     expect(nextMonth.map((x) => x.id)).toEqual([1]);
+  });
+
+  it('counts only each card next payment amount in totalCardHold and excludes later-month payments', () => {
+    const now = new Date();
+    const today = '2026-12-08';
+    // Next payment dates as of 2026-12-08:
+    // - SMBC: 2026-12-28 (Dec 26 is Sat -> Mon 12/28)
+    // - JCB:  2026-12-10
+    // - View: 2027-01-04 (Dec 4 already passed)
+    const allocated = allocateCardSettlements(
+      [
+        {
+          id: 1,
+          name: 'SMBC Nov',
+          amount: 30000,
+          source: 'smbc',
+          date: '2026-11-20',
+          due_date: '2026-12-28',
+          memo: null,
+          created_at: now,
+        },
+        {
+          id: 2,
+          name: 'SMBC Dec (next-month debit)',
+          amount: 20000,
+          source: 'smbc',
+          date: '2026-12-05',
+          due_date: '2027-01-26',
+          memo: null,
+          created_at: now,
+        },
+        {
+          id: 3,
+          name: 'JCB Nov',
+          amount: 10000,
+          source: 'jcb',
+          date: '2026-11-10',
+          due_date: '2026-12-10',
+          memo: null,
+          created_at: now,
+        },
+        {
+          id: 4,
+          name: 'JCB Late Nov (next-month debit)',
+          amount: 15000,
+          source: 'jcb',
+          date: '2026-11-20',
+          due_date: '2027-01-12',
+          memo: null,
+          created_at: now,
+        },
+        {
+          id: 5,
+          name: 'View Nov',
+          amount: 5000,
+          source: 'view',
+          date: '2026-11-25',
+          due_date: '2027-01-04',
+          memo: null,
+          created_at: now,
+        },
+        {
+          id: 6,
+          name: 'View Dec 7 (later debit)',
+          amount: 8000,
+          source: 'view',
+          date: '2026-12-07',
+          due_date: '2027-02-04',
+          memo: null,
+          created_at: now,
+        },
+      ],
+      { smbc: 0, jcb: 0, view: 0 }
+    );
+
+    const { cardSummaries, totalCardHold, nextPaymentDebits } = summarizeCardHolds(
+      allocated.unsettledByCard,
+      allocated.totalUnsettledByCard,
+      today
+    );
+
+    // Only next payment per card: 30,000 + 10,000 + 5,000 = 45,000 (not 88,000)
+    expect(totalCardHold).toBe(45000);
+
+    const smbc = cardSummaries.find((c) => c.card.id === 'smbc')!;
+    const jcb = cardSummaries.find((c) => c.card.id === 'jcb')!;
+    const view = cardSummaries.find((c) => c.card.id === 'view')!;
+
+    expect(smbc.nextPaymentDate).toBe('2026-12-28');
+    expect(smbc.nextPaymentAmount).toBe(30000);
+    expect(smbc.laterPaymentAmount).toBe(20000);
+    expect(smbc.unsettledTotal).toBe(50000);
+
+    expect(jcb.nextPaymentDate).toBe('2026-12-10');
+    expect(jcb.nextPaymentAmount).toBe(10000);
+    expect(jcb.laterPaymentAmount).toBe(15000);
+    expect(jcb.unsettledTotal).toBe(25000);
+
+    expect(view.nextPaymentDate).toBe('2027-01-04');
+    expect(view.nextPaymentAmount).toBe(5000);
+    expect(view.laterPaymentAmount).toBe(8000);
+    expect(view.unsettledTotal).toBe(13000);
+
+    expect(nextPaymentDebits).toEqual([
+      { dueDate: '2026-12-28', amount: 30000 },
+      { dueDate: '2026-12-10', amount: 10000 },
+      { dueDate: '2027-01-04', amount: 5000 },
+    ]);
+
+    // Later-month debits should not trigger shortfall when only current month salary is registered
+    expect(
+      checkCardDebitShortfall(20000, nextPaymentDebits, [
+        { yearMonth: '2026-12', estimatedAmount: 40000, status: 'planned' },
+      ])
+    ).toBeNull();
+  });
+
+  it('does not pull later payments into totalCardHold after early full settlement of next payment', () => {
+    const now = new Date();
+    const allocated = allocateCardSettlements(
+      [
+        {
+          id: 1,
+          name: 'SMBC Nov',
+          amount: 30000,
+          source: 'smbc',
+          date: '2026-11-20',
+          due_date: '2026-12-28',
+          memo: null,
+          created_at: now,
+        },
+        {
+          id: 2,
+          name: 'SMBC Dec',
+          amount: 20000,
+          source: 'smbc',
+          date: '2026-12-05',
+          due_date: '2027-01-26',
+          memo: null,
+          created_at: now,
+        },
+      ],
+      { smbc: 30000, jcb: 0, view: 0 }
+    );
+
+    const { cardSummaries, totalCardHold } = summarizeCardHolds(
+      allocated.unsettledByCard,
+      allocated.totalUnsettledByCard,
+      '2026-12-08'
+    );
+
+    const smbc = cardSummaries.find((c) => c.card.id === 'smbc')!;
+    expect(totalCardHold).toBe(0);
+    expect(smbc.nextPaymentAmount).toBe(0);
+    expect(smbc.laterPaymentAmount).toBe(20000);
+    expect(smbc.unsettledTotal).toBe(20000);
+  });
+
+  it('computes cash subscription debit dates with month-end clamping', () => {
+    expect(getSubscriptionCashDebitDate(27, '2026-12')).toBe('2026-12-27');
+    expect(getSubscriptionCashDebitDate(null, '2026-12')).toBe('2026-12-01');
+    expect(getSubscriptionCashDebitDate(31, '2026-04')).toBe('2026-04-30');
+    expect(getSubscriptionCashDebitDate(31, '2027-02')).toBe('2027-02-28');
+    expect(getSubscriptionCashDebitDate(31, '2028-02')).toBe('2028-02-29'); // leap year
+  });
+
+  it('posts cash subscriptions only on/after the specified billing day and catches up across month-end', () => {
+    const monthlyCashSub = {
+      cycle: 'monthly' as const,
+      billingMonth: null,
+      billingDay: 27,
+      source: 'cash' as const,
+      startYearMonth: '2026-12',
+    };
+
+    // Before the 27th: not due yet (must not deduct from cashPool early)
+    expect(getSubscriptionPostingDateIfDue(monthlyCashSub, '2026-12', '2026-12-08')).toBeNull();
+    expect(getSubscriptionPostingDateIfDue(monthlyCashSub, '2026-12', '2026-12-26')).toBeNull();
+
+    // On the 27th: due and posted with date = 2026-12-27
+    expect(getSubscriptionPostingDateIfDue(monthlyCashSub, '2026-12', '2026-12-27')).toEqual({
+      expenseDate: '2026-12-27',
+      dueDate: null,
+    });
+
+    // If app wasn't opened between Dec 27 and Jan 2: Dec is caught up, Jan still waits for Jan 27
+    expect(getSubscriptionPostingDateIfDue(monthlyCashSub, '2026-12', '2027-01-02')).toEqual({
+      expenseDate: '2026-12-27',
+      dueDate: null,
+    });
+    expect(getSubscriptionPostingDateIfDue(monthlyCashSub, '2027-01', '2027-01-02')).toBeNull();
+
+    // Respects startYearMonth (e.g., applyCurrentMonth = false)
+    expect(
+      getSubscriptionPostingDateIfDue(
+        { ...monthlyCashSub, billingDay: 5, startYearMonth: '2027-01' },
+        '2026-12',
+        '2026-12-08'
+      )
+    ).toBeNull();
+
+    // Yearly cash subscription respects both billingMonth and billingDay
+    const yearlyCashSub = {
+      cycle: 'yearly' as const,
+      billingMonth: 12,
+      billingDay: 25,
+      source: 'cash' as const,
+      startYearMonth: '2026-01',
+    };
+    expect(getSubscriptionPostingDateIfDue(yearlyCashSub, '2026-11', '2026-11-28')).toBeNull();
+    expect(getSubscriptionPostingDateIfDue(yearlyCashSub, '2026-12', '2026-12-24')).toBeNull();
+    expect(getSubscriptionPostingDateIfDue(yearlyCashSub, '2026-12', '2026-12-25')).toEqual({
+      expenseDate: '2026-12-25',
+      dueDate: null,
+    });
+
+    // Card subscription still posts on 1st of month with next-month card payment date
+    expect(
+      getSubscriptionPostingDateIfDue(
+        {
+          cycle: 'monthly',
+          billingMonth: null,
+          billingDay: null,
+          source: 'smbc',
+          startYearMonth: '2026-12',
+        },
+        '2026-12',
+        '2026-12-01'
+      )
+    ).toEqual({
+      expenseDate: '2026-12-01',
+      dueDate: '2027-01-26',
+    });
+  });
+
+  it('computes upcoming cash debits for the current month to include in buying power hold', () => {
+    const subs = [
+      {
+        id: 1,
+        name: '家賃',
+        amount: 60000,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 27,
+        source: 'cash' as const,
+        active: true,
+        startYearMonth: '2026-12',
+      },
+      {
+        id: 2,
+        name: 'ジム',
+        amount: 7700,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 15,
+        source: 'cash' as const,
+        active: true,
+        startYearMonth: '2026-10',
+      },
+      {
+        id: 3,
+        name: 'すでに引落済',
+        amount: 5000,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 5,
+        source: 'cash' as const,
+        active: true,
+        startYearMonth: '2026-10',
+      },
+      {
+        id: 4,
+        name: '来月開始',
+        amount: 3000,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 20,
+        source: 'cash' as const,
+        active: true,
+        startYearMonth: '2027-01',
+      },
+      {
+        id: 5,
+        name: '年額12月現金',
+        amount: 12000,
+        cycle: 'yearly' as const,
+        billingMonth: 12,
+        billingDay: 25,
+        source: 'cash' as const,
+        active: true,
+        startYearMonth: '2026-01',
+      },
+      {
+        id: 6,
+        name: '年額3月現金',
+        amount: 10000,
+        cycle: 'yearly' as const,
+        billingMonth: 3,
+        billingDay: 20,
+        source: 'cash' as const,
+        active: true,
+        startYearMonth: '2026-01',
+      },
+      {
+        id: 7,
+        name: '停止中',
+        amount: 4000,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 28,
+        source: 'cash' as const,
+        active: false,
+        startYearMonth: '2026-10',
+      },
+      {
+        id: 8,
+        name: 'カードサブスク',
+        amount: 980,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: null,
+        source: 'smbc' as const,
+        active: true,
+        startYearMonth: '2026-10',
+      },
+    ];
+
+    const upcoming = computeUpcomingCashDebits(subs, new Set([3]), '2026-12-08');
+    expect(upcoming).toEqual([
+      {
+        subscriptionId: 2,
+        name: 'ジム',
+        amount: 7700,
+        debitDate: '2026-12-15',
+        billingDay: 15,
+        cycle: 'monthly',
+      },
+      {
+        subscriptionId: 5,
+        name: '年額12月現金',
+        amount: 12000,
+        debitDate: '2026-12-25',
+        billingDay: 25,
+        cycle: 'yearly',
+      },
+      {
+        subscriptionId: 1,
+        name: '家賃',
+        amount: 60000,
+        debitDate: '2026-12-27',
+        billingDay: 27,
+        cycle: 'monthly',
+      },
+    ]);
+
+    // On Dec 15, ジム is posted (deducted from cashPool) and removed from upcoming hold
+    const upcomingOn15 = computeUpcomingCashDebits(subs, new Set([2, 3]), '2026-12-15');
+    expect(upcomingOn15.map((u) => u.subscriptionId)).toEqual([5, 1]);
+
+    // Cash debit before Dec 23 payday triggers shortfall warning if cashPool is insufficient
+    expect(
+      checkCardDebitShortfall(
+        5000,
+        upcoming.map((u) => ({ dueDate: u.debitDate, amount: u.amount })),
+        [{ yearMonth: '2026-12', estimatedAmount: 100000, status: 'planned' }]
+      )
+    ).toEqual({ dueDate: '2026-12-15', shortfall: 2700 });
   });
 });

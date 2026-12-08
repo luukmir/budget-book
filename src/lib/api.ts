@@ -213,6 +213,7 @@ export const api = {
       amount: number;
       cycle: SubscriptionCycle;
       billingMonth?: number | null;
+      billingDay?: number | null;
       source: ExpenseSource;
       memo?: string | null;
     }>;
@@ -230,6 +231,7 @@ export const api = {
       amount?: number;
       cycle?: SubscriptionCycle;
       billingMonth?: number | null;
+      billingDay?: number | null;
       source?: ExpenseSource;
       active?: boolean;
       memo?: string | null;

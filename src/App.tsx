@@ -125,7 +125,7 @@ export const App: React.FC = () => {
 
   return (
     <div
-      className="min-h-screen bg-[#f6f7f9] text-neutral-900 pb-28 safe-top"
+      className="min-h-dvh bg-[#f6f7f9] text-neutral-900 pb-28 safe-top"
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
@@ -252,7 +252,7 @@ export const App: React.FC = () => {
       </main>
 
       {/* Clean White Bottom Navigation Bar */}
-      <nav className="fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-neutral-200 safe-bottom">
+      <nav className="fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-neutral-200 safe-bottom transform-gpu">
         <div className="max-w-xl mx-auto px-2 h-15 grid grid-cols-5 items-center">
           <button
             type="button"

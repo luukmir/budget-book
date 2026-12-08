@@ -209,6 +209,20 @@ export function getSubscriptionCardDueDate(card: CardSource, billingYearMonth: s
 }
 
 /**
+ * Get the scheduled cash withdrawal date for a subscription in a given year-month (YYYY-MM).
+ * Clamps billingDay (1-31) to the last day of the month (e.g., 31 in Feb -> Feb 28/29).
+ */
+export function getSubscriptionCashDebitDate(
+  billingDay: number | null | undefined,
+  billingYearMonth: string
+): string {
+  const [year, month] = billingYearMonth.split('-').map(Number);
+  const days = getDaysInMonth(year, month);
+  const clampedDay = Math.min(Math.max(1, billingDay ?? 1), days);
+  return formatDateParts(year, month, clampedDay);
+}
+
+/**
  * Get the next upcoming payment date (>= fromDate) for a card.
  */
 export function getNextCardPaymentDate(card: CardSource, fromDate: string): string {

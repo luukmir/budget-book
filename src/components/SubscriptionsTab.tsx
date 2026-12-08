@@ -18,7 +18,7 @@ import {
   type Subscription,
   type SubscriptionCycle,
 } from '../../shared/types';
-import { getSubscriptionCardDueDate } from '../../shared/holidays';
+import { getSubscriptionCardDueDate, getSubscriptionCashDebitDate } from '../../shared/holidays';
 import { api } from '../lib/api';
 import { formatDateShort, formatYearMonth, formatYen } from '../lib/format';
 
@@ -35,6 +35,7 @@ interface DraftSubRow {
   cycle: SubscriptionCycle;
   amountStr: string;
   billingMonth: number;
+  billingDay: number;
   source: ExpenseSource;
 }
 
@@ -68,6 +69,7 @@ function makeEmptyRow(defaultSource: ExpenseSource, currentMonth: number): Draft
     cycle: 'monthly',
     amountStr: '',
     billingMonth: currentMonth,
+    billingDay: 1,
     source: defaultSource,
   };
 }
@@ -98,6 +100,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
   const [editCycle, setEditCycle] = useState<SubscriptionCycle>('monthly');
   const [editAmountStr, setEditAmountStr] = useState('');
   const [editBillingMonth, setEditBillingMonth] = useState(currentMonth);
+  const [editBillingDay, setEditBillingDay] = useState(1);
   const [editSource, setEditSource] = useState<ExpenseSource>(defaultExpenseSource);
   const [editSyncCurrentMonth, setEditSyncCurrentMonth] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
@@ -161,6 +164,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         cycle: tpl.cycle,
         amountStr: String(tpl.amount),
         billingMonth: tpl.billingMonth ?? currentMonth,
+        billingDay: 1,
         source: defaultExpenseSource,
       };
       if (prev.length === 1 && !prev[0].name.trim() && !prev[0].amountStr.trim()) {
@@ -170,12 +174,25 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
     });
   };
 
+  const nextYearMonth = `${String(currentMonth === 12 ? currentYear + 1 : currentYear).padStart(4, '0')}-${String(
+    currentMonth === 12 ? 1 : currentMonth + 1
+  ).padStart(2, '0')}`;
+
   const getRowDuePreview = (r: DraftSubRow): string | null => {
-    if (r.source === 'cash') return '現金プールから即時減算';
+    const baseYm = applyCurrentMonth ? currentYearMonth : nextYearMonth;
+    const [baseY, baseM] = baseYm.split('-').map(Number);
     const targetYm =
       r.cycle === 'monthly'
-        ? currentYearMonth
-        : `${String(r.billingMonth >= currentMonth ? currentYear : currentYear + 1).padStart(4, '0')}-${String(r.billingMonth).padStart(2, '0')}`;
+        ? baseYm
+        : `${String(r.billingMonth >= baseM ? baseY : baseY + 1).padStart(4, '0')}-${String(r.billingMonth).padStart(2, '0')}`;
+
+    if (r.source === 'cash') {
+      const debitDate = getSubscriptionCashDebitDate(r.billingDay, targetYm);
+      return debitDate <= today
+        ? `${formatDateShort(debitDate)} 付で現金プールから即時減算`
+        : `${formatDateShort(debitDate)} に現金プールから自動減算予定`;
+    }
+
     const due = getSubscriptionCardDueDate(r.source, targetYm);
     return `${Number(targetYm.slice(5, 7))}月計上 → ${formatDateShort(due)} 引落`;
   };
@@ -198,6 +215,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
       amount: Number(r.amountStr.replace(/[^\d]/g, '')),
       cycle: r.cycle,
       billingMonth: r.cycle === 'yearly' ? r.billingMonth : null,
+      billingDay: r.source === 'cash' ? r.billingDay : null,
       source: r.source,
     }));
 
@@ -229,6 +247,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
     setEditCycle(sub.cycle);
     setEditAmountStr(String(sub.amount));
     setEditBillingMonth(sub.billingMonth ?? currentMonth);
+    setEditBillingDay(sub.billingDay ?? 1);
     setEditSource(sub.source);
     setEditSyncCurrentMonth(false);
     setError(null);
@@ -245,6 +264,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         amount: Number(editAmountStr.replace(/[^\d]/g, '')),
         cycle: editCycle,
         billingMonth: editCycle === 'yearly' ? editBillingMonth : null,
+        billingDay: editSource === 'cash' ? editBillingDay : null,
         source: editSource,
         syncCurrentMonth: editSyncCurrentMonth,
       });
@@ -324,7 +344,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         <p className="text-[11px] text-neutral-500 mt-2.5 leading-relaxed">
           毎月分・該当月の年額分を自動で支出に計上します。カード払いは
           <strong className="text-neutral-800">登録月の翌月支払日（土日祝は翌平日）</strong>
-          に精算されます。
+          、現金払いは<strong className="text-neutral-800">指定日</strong>に現金プールから自動減算されます。
         </p>
 
         <button
@@ -498,6 +518,28 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                   })}
                 </div>
 
+                {row.source === 'cash' && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg bg-white border border-neutral-200 px-2.5 py-1.5">
+                    <span className="text-[11px] font-medium text-neutral-600">
+                      現金引き落とし日
+                    </span>
+                    <select
+                      value={row.billingDay}
+                      onChange={(e) =>
+                        updateRow(row.key, { billingDay: Number(e.target.value) })
+                      }
+                      className="rounded-md bg-[#f6f7f9] border border-neutral-300 px-2 py-1 text-xs font-semibold text-neutral-900 outline-none"
+                      aria-label="現金引き落とし日"
+                    >
+                      {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                        <option key={d} value={d}>
+                          {d === 31 ? '31日（月末）' : `${d}日`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
                 <div className="text-[10px] text-neutral-500 flex items-center gap-1">
                   <CreditCard className="w-3 h-3 text-neutral-400 shrink-0" />
                   <span>{getRowDuePreview(row)}</span>
@@ -524,10 +566,10 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
             />
             <div className="text-xs">
               <div className="font-semibold text-neutral-800">
-                今月分（{formatYearMonth(currentYearMonth)}）も今すぐ支出に計上する
+                今月分（{formatYearMonth(currentYearMonth)}）から対象にする
               </div>
               <div className="text-[11px] text-neutral-500">
-                今月分を手動入力済みの場合はチェックを外すと来月から自動計上されます
+                カード払いは今月計上、現金払いは指定日に現金プールから自動減算されます（今月分を手動入力済みの場合はチェックを外すと来月から適用）
               </div>
             </div>
           </label>
@@ -571,7 +613,13 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-sm font-bold text-neutral-900 truncate">{sub.name}</span>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-700 font-medium">
-                      {sub.cycle === 'yearly' ? `毎年 ${sub.billingMonth}月` : '毎月'}
+                      {sub.cycle === 'yearly'
+                        ? sub.source === 'cash'
+                          ? `毎年 ${sub.billingMonth}月${sub.billingDay ?? 1}日`
+                          : `毎年 ${sub.billingMonth}月`
+                        : sub.source === 'cash'
+                          ? `毎月 ${sub.billingDay ?? 1}日`
+                          : '毎月'}
                     </span>
                     <span
                       className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${SOURCE_BADGE[sub.source]}`}
@@ -663,7 +711,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         >
           <form
             onSubmit={handleSaveEdit}
-            className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white border border-neutral-200 p-5 space-y-3.5 shadow-xl safe-bottom"
+            className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white border border-neutral-200 p-5 space-y-3.5 shadow-xl max-h-[calc(92dvh-env(safe-area-inset-top))] overflow-y-auto overscroll-contain safe-bottom"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-neutral-900">サブスクを編集</h3>
@@ -761,6 +809,28 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                 ))}
               </div>
             </div>
+
+            {editSource === 'cash' && (
+              <div>
+                <label className="block text-xs text-neutral-500 mb-1">
+                  現金引き落とし日（指定日に現金プールから自動減算）
+                </label>
+                <select
+                  value={editBillingDay}
+                  onChange={(e) => setEditBillingDay(Number(e.target.value))}
+                  className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2 text-sm font-semibold text-neutral-900"
+                >
+                  {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                    <option key={d} value={d}>
+                      {d === 31 ? '31日（月末）' : `${d}日`}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[10px] text-neutral-400 mt-1">
+                  29〜31日を指定した場合、日数が少ない月は月末日に自動調整されます
+                </p>
+              </div>
+            )}
 
             {editTarget.postedThisMonth && (
               <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#f6f7f9] border border-neutral-200 cursor-pointer">

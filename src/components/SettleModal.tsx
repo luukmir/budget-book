@@ -74,14 +74,14 @@ export const SettleModal: React.FC<SettleModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white border border-neutral-200 p-5 shadow-xl space-y-4 safe-bottom">
+      <div className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white border border-neutral-200 p-5 shadow-xl space-y-4 max-h-[calc(92dvh-env(safe-area-inset-top))] overflow-y-auto overscroll-contain safe-bottom">
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-base font-bold text-neutral-900">
               {cardSummary.card.label} を精算
             </h2>
             <p className="text-xs text-neutral-500">
-              現金プールとカード拘束金を同額減らします（買付余力は変わりません）
+              現金プールからカード利用分を精算します（次回引落分の精算では買付余力は変わりません）
             </p>
           </div>
           <button
@@ -95,15 +95,17 @@ export const SettleModal: React.FC<SettleModalProps> = ({
 
         <div className="p-3.5 rounded-xl bg-[#f6f7f9] border border-neutral-200 flex items-center justify-between text-xs">
           <div>
-            <div className="text-neutral-500">現在の拘束金合計</div>
+            <div className="text-neutral-500">未引落残高合計</div>
             <div className="text-lg font-bold tabular-nums text-neutral-900">
               {formatYen(cardSummary.unsettledTotal)}
             </div>
           </div>
           <div className="text-right">
-            <div className="text-neutral-500">次回引き落とし日</div>
-            <div className="text-sm font-semibold text-neutral-800">
-              {formatDateShort(cardSummary.nextPaymentDate)}
+            <div className="text-neutral-500">
+              次回引落 ({formatDateShort(cardSummary.nextPaymentDate)})
+            </div>
+            <div className="text-sm font-semibold tabular-nums text-amber-700">
+              {formatYen(cardSummary.nextPaymentAmount)}
             </div>
           </div>
         </div>
@@ -124,7 +126,7 @@ export const SettleModal: React.FC<SettleModalProps> = ({
             onClick={() => setAmountStr(String(cardSummary.unsettledTotal))}
             className="px-3 py-1.5 rounded-lg bg-neutral-100 border border-neutral-200 text-xs text-neutral-800 font-medium"
           >
-            拘束金を全額精算 ({formatYen(cardSummary.unsettledTotal)})
+            未引落を全額精算 ({formatYen(cardSummary.unsettledTotal)})
           </button>
         </div>
 

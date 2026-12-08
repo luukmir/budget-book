@@ -11,13 +11,14 @@ export interface Subscription {
   amount: number;
   cycle: SubscriptionCycle;
   billingMonth: number | null; // 1-12 for yearly, null for monthly
+  billingDay: number | null; // 1-31 for cash subscriptions, null for cards
   source: ExpenseSource;
   active: boolean;
   startYearMonth: string; // YYYY-MM
   memo: string | null;
   createdAt: string;
   postedThisMonth: boolean;
-  nextDueDate: string | null; // Preview of next card withdrawal date
+  nextDueDate: string | null; // Preview of next debit/withdrawal date (cash or card)
 }
 
 export interface CardDefinition {
@@ -162,6 +163,15 @@ export interface CardHoldSummary {
   }>;
 }
 
+export interface CashDebitScheduleItem {
+  subscriptionId: number;
+  name: string;
+  amount: number;
+  debitDate: string; // YYYY-MM-DD
+  billingDay: number;
+  cycle: SubscriptionCycle;
+}
+
 export interface AnnualIncomeSummary {
   year: number;
   salaryTotal: number;
@@ -180,11 +190,13 @@ export interface DashboardSummary {
   currentYearMonth: string; // YYYY-MM
   settings: AppSettings;
   cashPool: number; // 現在の現金プール（実際の残高に一致）
-  totalCardHold: number; // カード未引落（拘束金）合計
+  totalCardHold: number; // カード拘束金合計（各カードの次回支払い分のみ）
+  totalCashDebitHold: number; // 今月の現金引き落とし予定（未実行の定額サブスク）合計
+  totalDebitHold: number; // 引き落とし拘束金合計 = totalCardHold + totalCashDebitHold
   plannedSalaryThisMonth: number; // 今月の未確定予定給料合計
   plannedSalaryAll: number; // 全未確定予定給料合計
-  immediateBuyingPower: number; // 手元買付余力 = cashPool - totalCardHold
-  buyingPower: number; // 買付余力（今月見込込み） = cashPool + plannedSalaryThisMonth - totalCardHold - safetyBuffer
+  immediateBuyingPower: number; // 手元買付余力 = cashPool - totalDebitHold
+  buyingPower: number; // 買付余力（今月見込込み） = cashPool + plannedSalaryThisMonth - totalDebitHold - safetyBuffer
   buyingPowerRaw: number; // 安全枠控除前の買付余力
   remainingDaysInMonth: number; // 今日含む月末までの日数
   dailyAllowance: number; // 1日あたり使える目安
@@ -200,6 +212,7 @@ export interface DashboardSummary {
   subscriptionMonthlyEquivalent: number;
   unconfirmedOverdueSalaries: PlannedSalary[];
   cardSummaries: CardHoldSummary[];
+  upcomingCashDebits: CashDebitScheduleItem[];
   annualIncome: AnnualIncomeSummary;
   recentNames: {
     expense: string[];

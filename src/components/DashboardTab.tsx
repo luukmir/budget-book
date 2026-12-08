@@ -56,7 +56,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
   const StatusIcon = statusConfig.Icon;
 
   const totalResources = Math.max(1, data.cashPool + data.plannedSalaryThisMonth);
-  const holdRatio = Math.min(100, Math.max(0, (data.totalCardHold / totalResources) * 100));
+  const holdRatio = Math.min(100, Math.max(0, (data.totalDebitHold / totalResources) * 100));
   const bufferRatio = Math.min(
     100 - holdRatio,
     Math.max(0, (data.settings.safetyBuffer / totalResources) * 100)
@@ -185,7 +185,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
             </span>
             <span className="flex items-center gap-1">
               <span className="w-2 h-2 rounded-full bg-amber-400" />
-              カード拘束金 {Math.round(holdRatio)}%
+              引き落とし拘束 {Math.round(holdRatio)}%
             </span>
             {data.settings.safetyBuffer > 0 && (
               <span className="flex items-center gap-1">
@@ -223,11 +223,13 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </button>
 
           <div className="text-left rounded-lg p-1.5">
-            <div className="text-[10px] text-neutral-500">−カード拘束金</div>
+            <div className="text-[10px] text-neutral-500">−引き落とし拘束</div>
             <div className="font-bold tabular-nums text-sm text-amber-700 mt-0.5">
-              -{formatYen(data.totalCardHold)}
+              -{formatYen(data.totalDebitHold)}
             </div>
-            <div className="text-[10px] text-neutral-400">未引落合計</div>
+            <div className="text-[10px] text-neutral-400">
+              {data.totalCashDebitHold > 0 ? 'カード＋現金引落' : '次回引落合計'}
+            </div>
           </div>
         </div>
 
@@ -304,17 +306,19 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
         <ChevronRight className="w-4 h-4 text-neutral-400" />
       </button>
 
-      {/* Credit Card Holds & Upcoming Debits */}
+      {/* Credit Card & Cash Scheduled Debits */}
       <section className="rounded-2xl bg-white border border-neutral-200 overflow-hidden">
         <div className="px-4 py-3.5 border-b border-neutral-100 flex items-center justify-between">
           <div>
-            <h2 className="text-sm font-bold text-neutral-900">カード引き落とし予定</h2>
-            <p className="text-[11px] text-neutral-500">土日祝は翌平日に自動調整</p>
+            <h2 className="text-sm font-bold text-neutral-900">引き落とし予定</h2>
+            <p className="text-[11px] text-neutral-500">
+              次回引落分を余力に計上・カードは土日祝→翌平日
+            </p>
           </div>
           <div className="text-right">
             <div className="text-[10px] text-neutral-400">拘束合計</div>
             <div className="text-sm font-bold tabular-nums text-neutral-900">
-              {formatYen(data.totalCardHold)}
+              {formatYen(data.totalDebitHold)}
             </div>
           </div>
         </div>
@@ -340,11 +344,6 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                       {formatDateShort(cs.nextPaymentDate)}
                     </strong>
                   </span>
-                  {cs.nextPaymentAmount > 0 && (
-                    <span className="text-amber-700 tabular-nums">
-                      次回分 {formatYen(cs.nextPaymentAmount)}
-                    </span>
-                  )}
                   {cs.laterPaymentAmount > 0 && (
                     <span className="tabular-nums">翌月以降 {formatYen(cs.laterPaymentAmount)}</span>
                   )}
@@ -355,12 +354,12 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                 <div className="text-right">
                   <div
                     className={`text-base font-bold tabular-nums ${
-                      cs.unsettledTotal > 0 ? 'text-neutral-900' : 'text-neutral-300'
+                      cs.nextPaymentAmount > 0 ? 'text-neutral-900' : 'text-neutral-300'
                     }`}
                   >
-                    {formatYen(cs.unsettledTotal)}
+                    {formatYen(cs.nextPaymentAmount)}
                   </div>
-                  <div className="text-[10px] text-neutral-400">未引落</div>
+                  <div className="text-[10px] text-neutral-400">次回分</div>
                 </div>
                 <button
                   type="button"
@@ -373,6 +372,60 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
               </div>
             </div>
           ))}
+
+          {/* Cash Scheduled Debits */}
+          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full shrink-0 bg-neutral-500" />
+                <span className="text-sm font-semibold text-neutral-900">現金引き落とし</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-500">
+                  {data.upcomingCashDebits.length > 0
+                    ? `今月 ${data.upcomingCashDebits.length}件`
+                    : '指定日'}
+                </span>
+              </div>
+              {data.upcomingCashDebits.length > 0 ? (
+                <div className="mt-1 space-y-0.5 text-[11px] text-neutral-500">
+                  {data.upcomingCashDebits.map((item) => (
+                    <div key={item.subscriptionId} className="flex items-center gap-2 min-w-0">
+                      <span className="font-medium text-neutral-800 tabular-nums shrink-0">
+                        {formatDateShort(item.debitDate)}
+                      </span>
+                      <span className="truncate">{item.name}</span>
+                      <span className="tabular-nums text-neutral-600 shrink-0">
+                        {formatYen(item.amount)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="mt-1 text-[11px] text-neutral-400">
+                  今月の未実行予定なし（サブスクで設定可）
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <div className="text-right">
+                <div
+                  className={`text-base font-bold tabular-nums ${
+                    data.totalCashDebitHold > 0 ? 'text-neutral-900' : 'text-neutral-300'
+                  }`}
+                >
+                  {formatYen(data.totalCashDebitHold)}
+                </div>
+                <div className="text-[10px] text-neutral-400">今月予定</div>
+              </div>
+              <button
+                type="button"
+                onClick={onGoSubscriptionsTab}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-neutral-100 hover:bg-neutral-200 text-neutral-800 transition"
+              >
+                管理
+              </button>
+            </div>
+          </div>
         </div>
       </section>
 

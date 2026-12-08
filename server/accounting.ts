@@ -9,6 +9,7 @@ import {
   type CardHoldSummary,
   type CardSettlement,
   type CardSource,
+  type CashDebitScheduleItem,
   type DashboardSummary,
   type Expense,
   type ExpenseSource,
@@ -21,6 +22,7 @@ import {
   getMonthRange,
   getNextCardPaymentDate,
   getSubscriptionCardDueDate,
+  getSubscriptionCashDebitDate,
   getSundayWeekRange,
   getTodayJST,
   parseDateParts,
@@ -88,6 +90,7 @@ interface RawSubscriptionRow {
   amount: number;
   cycle: SubscriptionCycle;
   billing_month: number | null;
+  billing_day: number | null;
   source: ExpenseSource;
   active: boolean;
   start_year_month: string;
@@ -121,13 +124,44 @@ export function computeSubscriptionNextBillingYm(
   return `${String(targetYear).padStart(4, '0')}-${String(targetMonth).padStart(2, '0')}`;
 }
 
+export function getSubscriptionPostingDateIfDue(
+  sub: {
+    cycle: SubscriptionCycle;
+    billingMonth: number | null;
+    billingDay: number | null;
+    source: ExpenseSource;
+    startYearMonth: string;
+  },
+  targetYearMonth: string,
+  todayStr: string
+): { expenseDate: string; dueDate: string | null } | null {
+  if (sub.startYearMonth > targetYearMonth) return null;
+  const targetMonth = Number(targetYearMonth.slice(5, 7));
+  if (sub.cycle === 'yearly' && Number(sub.billingMonth) !== targetMonth) {
+    return null;
+  }
+
+  if (sub.source === 'cash') {
+    const debitDate = getSubscriptionCashDebitDate(sub.billingDay, targetYearMonth);
+    if (debitDate > todayStr) {
+      return null;
+    }
+    return { expenseDate: debitDate, dueDate: null };
+  }
+
+  return {
+    expenseDate: `${targetYearMonth}-01`,
+    dueDate: getSubscriptionCardDueDate(sub.source, targetYearMonth),
+  };
+}
+
 export async function listSubscriptions(todayStr: string = getTodayJST()): Promise<Subscription[]> {
   const currentYearMonth = todayStr.slice(0, 7);
   const [subRes, runRes] = await Promise.all([
     pool.query<RawSubscriptionRow>(
-      `SELECT id, name, amount, cycle, billing_month, source, active, start_year_month, memo, created_at
+      `SELECT id, name, amount, cycle, billing_month, billing_day, source, active, start_year_month, memo, created_at
        FROM subscriptions
-       ORDER BY active DESC, cycle ASC, billing_month ASC NULLS FIRST, id ASC`
+       ORDER BY active DESC, cycle ASC, billing_month ASC NULLS FIRST, billing_day ASC NULLS FIRST, id ASC`
     ),
     pool.query<{ subscription_id: number }>(
       `SELECT subscription_id FROM subscription_runs WHERE billing_year_month = $1`,
@@ -139,6 +173,7 @@ export async function listSubscriptions(todayStr: string = getTodayJST()): Promi
 
   return subRes.rows.map((row) => {
     const postedThisMonth = postedSet.has(row.id);
+    const billingDay = row.billing_day !== null ? Number(row.billing_day) : null;
     const nextBillingYm = computeSubscriptionNextBillingYm(
       {
         cycle: row.cycle,
@@ -150,7 +185,7 @@ export async function listSubscriptions(todayStr: string = getTodayJST()): Promi
     );
     const nextDueDate =
       row.source === 'cash'
-        ? null
+        ? getSubscriptionCashDebitDate(billingDay, nextBillingYm)
         : getSubscriptionCardDueDate(row.source, nextBillingYm);
 
     return {
@@ -159,6 +194,7 @@ export async function listSubscriptions(todayStr: string = getTodayJST()): Promi
       amount: Number(row.amount),
       cycle: row.cycle,
       billingMonth: row.billing_month !== null ? Number(row.billing_month) : null,
+      billingDay,
       source: row.source,
       active: Boolean(row.active),
       startYearMonth: row.start_year_month,
@@ -171,13 +207,16 @@ export async function listSubscriptions(todayStr: string = getTodayJST()): Promi
 }
 
 /**
- * Automatically materialize active subscriptions due in the current month into expenses.
- * Card subscriptions are scheduled for the card's payment date in the NEXT month (土日祝→翌平日).
+ * Automatically materialize active subscriptions due up to today into expenses.
+ * - Card subscriptions are posted on the 1st of the month and scheduled for the card's next-month payment date (土日祝→翌平日).
+ * - Cash subscriptions are posted once their specified billing_day (clamped to month-end) arrives, deducting from cashPool on that date.
  */
 export async function runAutoSubscriptions(todayStr: string = getTodayJST()): Promise<number> {
   const currentYearMonth = todayStr.slice(0, 7);
-  const currentMonth = Number(todayStr.slice(5, 7));
-  const expenseDate = `${currentYearMonth}-01`;
+  const [cy, cm] = currentYearMonth.split('-').map(Number);
+  const prevY = cm === 1 ? cy - 1 : cy;
+  const prevM = cm === 1 ? 12 : cm - 1;
+  const prevYearMonth = `${String(prevY).padStart(4, '0')}-${String(prevM).padStart(2, '0')}`;
 
   const client = await pool.connect();
   let createdCount = 0;
@@ -186,7 +225,7 @@ export async function runAutoSubscriptions(todayStr: string = getTodayJST()): Pr
     await client.query('SELECT pg_advisory_xact_lock(94827166)');
 
     const { rows: subs } = await client.query<RawSubscriptionRow>(
-      `SELECT id, name, amount, cycle, billing_month, source, active, start_year_month, memo, created_at
+      `SELECT id, name, amount, cycle, billing_month, billing_day, source, active, start_year_month, memo, created_at
        FROM subscriptions
        WHERE active = TRUE AND start_year_month <= $1
        ORDER BY id ASC`,
@@ -194,38 +233,50 @@ export async function runAutoSubscriptions(todayStr: string = getTodayJST()): Pr
     );
 
     for (const sub of subs) {
-      if (sub.cycle === 'yearly' && Number(sub.billing_month) !== currentMonth) {
-        continue;
+      // Cash subscriptions can have late-month debit dates (e.g. 27th/31st), so also catch up prevYearMonth
+      // if the app wasn't opened between that debit date and the start of the new month.
+      const targetMonths =
+        sub.source === 'cash' ? [prevYearMonth, currentYearMonth] : [currentYearMonth];
+
+      for (const targetYm of targetMonths) {
+        const posting = getSubscriptionPostingDateIfDue(
+          {
+            cycle: sub.cycle,
+            billingMonth: sub.billing_month !== null ? Number(sub.billing_month) : null,
+            billingDay: sub.billing_day !== null ? Number(sub.billing_day) : null,
+            source: sub.source,
+            startYearMonth: sub.start_year_month,
+          },
+          targetYm,
+          todayStr
+        );
+        if (!posting) continue;
+
+        const { rows: existing } = await client.query(
+          `SELECT 1 FROM subscription_runs
+           WHERE subscription_id = $1 AND billing_year_month = $2`,
+          [sub.id, targetYm]
+        );
+        if (existing.length > 0) continue;
+
+        const memoText = sub.memo
+          ? `サブスク (${sub.cycle === 'yearly' ? '年額' : '月額'}) / ${sub.memo}`
+          : `サブスク (${sub.cycle === 'yearly' ? '年額' : '月額'})`;
+
+        const expRes = await client.query<{ id: number }>(
+          `INSERT INTO expenses (name, amount, source, date, due_date, memo)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id`,
+          [sub.name, Number(sub.amount), sub.source, posting.expenseDate, posting.dueDate, memoText]
+        );
+
+        await client.query(
+          `INSERT INTO subscription_runs (subscription_id, billing_year_month, expense_id)
+           VALUES ($1, $2, $3)`,
+          [sub.id, targetYm, expRes.rows[0].id]
+        );
+        createdCount += 1;
       }
-
-      const { rows: existing } = await client.query(
-        `SELECT 1 FROM subscription_runs
-         WHERE subscription_id = $1 AND billing_year_month = $2`,
-        [sub.id, currentYearMonth]
-      );
-      if (existing.length > 0) continue;
-
-      const dueDate =
-        sub.source === 'cash'
-          ? null
-          : getSubscriptionCardDueDate(sub.source, currentYearMonth);
-      const memoText = sub.memo
-        ? `サブスク (${sub.cycle === 'yearly' ? '年額' : '月額'}) / ${sub.memo}`
-        : `サブスク (${sub.cycle === 'yearly' ? '年額' : '月額'})`;
-
-      const expRes = await client.query<{ id: number }>(
-        `INSERT INTO expenses (name, amount, source, date, due_date, memo)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id`,
-        [sub.name, Number(sub.amount), sub.source, expenseDate, dueDate, memoText]
-      );
-
-      await client.query(
-        `INSERT INTO subscription_runs (subscription_id, billing_year_month, expense_id)
-         VALUES ($1, $2, $3)`,
-        [sub.id, currentYearMonth, expRes.rows[0].id]
-      );
-      createdCount += 1;
     }
 
     await client.query('COMMIT');
@@ -621,6 +672,103 @@ export function getOverdueUnconfirmedSalaries(
     .sort((a, b) => a.yearMonth.localeCompare(b.yearMonth) || a.id - b.id);
 }
 
+/**
+ * Build per-card hold summaries and compute totalCardHold using ONLY each card's
+ * next payment amount (dueDate <= nextPaymentDate), excluding later-month payments.
+ */
+export function summarizeCardHolds(
+  unsettledByCard: Record<CardSource, Map<string, number>>,
+  totalUnsettledByCard: Record<CardSource, number>,
+  today: string
+): {
+  cardSummaries: CardHoldSummary[];
+  totalCardHold: number;
+  nextPaymentDebits: Array<{ dueDate: string; amount: number }>;
+} {
+  const cardSummaries: CardHoldSummary[] = CARD_SOURCES.map((card) => {
+    const nextPaymentDate = getNextCardPaymentDate(card, today);
+    const map = unsettledByCard[card];
+    const upcomingSchedule = Array.from(map.entries())
+      .map(([dueDate, amount]) => ({ dueDate, amount }))
+      .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+
+    let nextPaymentAmount = 0;
+    let laterPaymentAmount = 0;
+    for (const item of upcomingSchedule) {
+      if (item.dueDate <= nextPaymentDate) {
+        nextPaymentAmount += item.amount;
+      } else {
+        laterPaymentAmount += item.amount;
+      }
+    }
+
+    return {
+      card: CARD_DEFINITIONS[card],
+      unsettledTotal: totalUnsettledByCard[card],
+      nextPaymentDate,
+      nextPaymentAmount,
+      laterPaymentAmount,
+      upcomingSchedule,
+    };
+  });
+
+  const totalCardHold = cardSummaries.reduce((sum, cs) => sum + cs.nextPaymentAmount, 0);
+  const nextPaymentDebits = cardSummaries.flatMap((cs) =>
+    cs.upcomingSchedule.filter((item) => item.dueDate <= cs.nextPaymentDate)
+  );
+
+  return { cardSummaries, totalCardHold, nextPaymentDebits };
+}
+
+/**
+ * Compute upcoming (unposted) cash subscription debits scheduled later in the current month.
+ * Once the debit date arrives, runAutoSubscriptions posts the expense to cashPool so it is
+ * no longer in upcomingCashDebits, keeping buyingPower continuous.
+ */
+export function computeUpcomingCashDebits(
+  subscriptions: Array<{
+    id: number;
+    name: string;
+    amount: number;
+    cycle: SubscriptionCycle;
+    billingMonth: number | null;
+    billingDay: number | null;
+    source: ExpenseSource;
+    active: boolean;
+    startYearMonth: string;
+  }>,
+  postedThisMonthIds: Set<number>,
+  todayStr: string
+): CashDebitScheduleItem[] {
+  const currentYearMonth = todayStr.slice(0, 7);
+  const currentMonth = Number(todayStr.slice(5, 7));
+  const items: CashDebitScheduleItem[] = [];
+
+  for (const sub of subscriptions) {
+    if (!sub.active || sub.source !== 'cash') continue;
+    if (sub.startYearMonth > currentYearMonth) continue;
+    if (sub.cycle === 'yearly' && Number(sub.billingMonth) !== currentMonth) continue;
+    if (postedThisMonthIds.has(sub.id)) continue;
+
+    const billingDay = sub.billingDay ?? 1;
+    const debitDate = getSubscriptionCashDebitDate(billingDay, currentYearMonth);
+    if (debitDate <= todayStr) continue;
+
+    items.push({
+      subscriptionId: sub.id,
+      name: sub.name,
+      amount: Number(sub.amount),
+      debitDate,
+      billingDay,
+      cycle: sub.cycle,
+    });
+  }
+
+  return items.sort(
+    (a, b) => a.debitDate.localeCompare(b.debitDate) || a.subscriptionId - b.subscriptionId
+  );
+}
+
 export async function buildDashboardSummary(options?: {
   year?: number;
   today?: string;
@@ -642,6 +790,7 @@ export async function buildDashboardSummary(options?: {
     plannedRes,
     adjRes,
     activeSubsRes,
+    subRunsRes,
   ] = await Promise.all([
     getSettings(),
     getAllAllocatedExpenses(),
@@ -659,8 +808,14 @@ export async function buildDashboardSummary(options?: {
     pool.query<{ total: number }>(
       'SELECT COALESCE(SUM(delta), 0)::bigint AS total FROM balance_adjustments'
     ),
-    pool.query<{ amount: number; cycle: SubscriptionCycle }>(
-      'SELECT amount, cycle FROM subscriptions WHERE active = TRUE'
+    pool.query<RawSubscriptionRow>(
+      `SELECT id, name, amount, cycle, billing_month, billing_day, source, active, start_year_month, memo, created_at
+       FROM subscriptions
+       WHERE active = TRUE`
+    ),
+    pool.query<{ subscription_id: number }>(
+      'SELECT subscription_id FROM subscription_runs WHERE billing_year_month = $1',
+      [currentYearMonth]
     ),
   ]);
 
@@ -717,10 +872,30 @@ export async function buildDashboardSummary(options?: {
     cashExpensesAll -
     totalCardSettlements;
 
-  const totalCardHold =
-    allocated.totalUnsettledByCard.smbc +
-    allocated.totalUnsettledByCard.jcb +
-    allocated.totalUnsettledByCard.view;
+  const { cardSummaries, totalCardHold, nextPaymentDebits } = summarizeCardHolds(
+    allocated.unsettledByCard,
+    allocated.totalUnsettledByCard,
+    today
+  );
+
+  const postedThisMonthSubIds = new Set(subRunsRes.rows.map((r) => r.subscription_id));
+  const upcomingCashDebits = computeUpcomingCashDebits(
+    activeSubsRes.rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      amount: Number(r.amount),
+      cycle: r.cycle,
+      billingMonth: r.billing_month !== null ? Number(r.billing_month) : null,
+      billingDay: r.billing_day !== null ? Number(r.billing_day) : null,
+      source: r.source,
+      active: Boolean(r.active),
+      startYearMonth: r.start_year_month,
+    })),
+    postedThisMonthSubIds,
+    today
+  );
+  const totalCashDebitHold = upcomingCashDebits.reduce((sum, item) => sum + item.amount, 0);
+  const totalDebitHold = totalCardHold + totalCashDebitHold;
 
   let plannedSalaryThisMonth = 0;
   let plannedSalaryAll = 0;
@@ -733,45 +908,20 @@ export async function buildDashboardSummary(options?: {
     }
   }
 
-  const immediateBuyingPower = cashPool - totalCardHold;
-  const buyingPowerRaw = cashPool + plannedSalaryThisMonth - totalCardHold;
+  const immediateBuyingPower = cashPool - totalDebitHold;
+  const buyingPowerRaw = cashPool + plannedSalaryThisMonth - totalDebitHold;
   const buyingPower = buyingPowerRaw - settings.safetyBuffer;
 
   const remainingDaysInMonth = Math.max(1, monthRange.days - todayDay + 1);
   const dailyAllowance = Math.floor(buyingPower / remainingDaysInMonth);
   const weeklyAllowance = Math.floor(dailyAllowance * Math.min(7, remainingDaysInMonth));
 
-  // Per-card hold & upcoming debit schedule
-  const cardSummaries: CardHoldSummary[] = CARD_SOURCES.map((card) => {
-    const nextPaymentDate = getNextCardPaymentDate(card, today);
-    const map = allocated.unsettledByCard[card];
-    const upcomingSchedule = Array.from(map.entries())
-      .map(([dueDate, amount]) => ({ dueDate, amount }))
-      .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
-
-    let nextPaymentAmount = 0;
-    let laterPaymentAmount = 0;
-    for (const item of upcomingSchedule) {
-      if (item.dueDate <= nextPaymentDate) {
-        nextPaymentAmount += item.amount;
-      } else {
-        laterPaymentAmount += item.amount;
-      }
-    }
-
-    return {
-      card: CARD_DEFINITIONS[card],
-      unsettledTotal: allocated.totalUnsettledByCard[card],
-      nextPaymentDate,
-      nextPaymentAmount,
-      laterPaymentAmount,
-      upcomingSchedule,
-    };
-  });
-
   // Chronological check assuming planned salaries are deposited on the 23rd of their yearMonth
-  const allUpcomingDebits = cardSummaries.flatMap((c) => c.upcomingSchedule);
-  const debitShortfall = checkCardDebitShortfall(cashPool, allUpcomingDebits, plannedSalaries);
+  const allNextDebits = [
+    ...nextPaymentDebits,
+    ...upcomingCashDebits.map((d) => ({ dueDate: d.debitDate, amount: d.amount })),
+  ];
+  const debitShortfall = checkCardDebitShortfall(cashPool, allNextDebits, plannedSalaries);
   const nextTotalDebitWarning = debitShortfall !== null;
 
   let status: 'safe' | 'caution' | 'danger' = 'safe';
@@ -782,7 +932,7 @@ export async function buildDashboardSummary(options?: {
   } else if (debitShortfall) {
     status = 'danger';
     const [, sm, sd] = debitShortfall.dueDate.split('-').map(Number);
-    statusMessage = `${sm}/${sd} のカード引き落としで ¥${debitShortfall.shortfall.toLocaleString('ja-JP')} 不足する見込みです（毎月23日給料加算考慮）`;
+    statusMessage = `${sm}/${sd} の引き落としで ¥${debitShortfall.shortfall.toLocaleString('ja-JP')} 不足する見込みです（毎月23日給料加算考慮）`;
   } else if (dailyAllowance < 1500) {
     status = 'caution';
     statusMessage = '1日あたりの使える目安が少なくなっています';
@@ -855,6 +1005,8 @@ export async function buildDashboardSummary(options?: {
     settings,
     cashPool,
     totalCardHold,
+    totalCashDebitHold,
+    totalDebitHold,
     plannedSalaryThisMonth,
     plannedSalaryAll,
     immediateBuyingPower,
@@ -874,6 +1026,7 @@ export async function buildDashboardSummary(options?: {
     subscriptionMonthlyEquivalent,
     unconfirmedOverdueSalaries,
     cardSummaries,
+    upcomingCashDebits,
     annualIncome,
     recentNames: {
       expense: recentExpenseNames,

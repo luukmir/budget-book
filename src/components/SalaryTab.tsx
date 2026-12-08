@@ -530,7 +530,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
         >
           <form
             onSubmit={handleConfirm}
-            className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white border border-neutral-200 p-5 space-y-4 shadow-xl safe-bottom"
+            className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white border border-neutral-200 p-5 space-y-4 shadow-xl max-h-[calc(92dvh-env(safe-area-inset-top))] overflow-y-auto overscroll-contain safe-bottom"
           >
             <div className="flex items-center justify-between">
               <div>
