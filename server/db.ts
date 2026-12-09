@@ -138,6 +138,24 @@ export async function initDb(): Promise<void> {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         PRIMARY KEY (subscription_id, billing_year_month)
       );
+
+      CREATE TABLE IF NOT EXISTS daily_asset_snapshots (
+        date DATE PRIMARY KEY,
+        cash_pool BIGINT NOT NULL DEFAULT 0,
+        brokerage_cash BIGINT NOT NULL DEFAULT 0,
+        mutual_fund BIGINT NOT NULL DEFAULT 0,
+        jp_stock BIGINT NOT NULL DEFAULT 0,
+        us_stock BIGINT NOT NULL DEFAULT 0,
+        investment_total BIGINT NOT NULL DEFAULT 0,
+        total_assets BIGINT NOT NULL DEFAULT 0,
+        day_pnl BIGINT,
+        day_pnl_pct NUMERIC(8, 2),
+        unrealized_pnl BIGINT,
+        unrealized_pnl_pct NUMERIC(8, 2),
+        holdings_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        source_generated_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
     `);
 
     // Seed useful quick presets once if table is empty

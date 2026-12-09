@@ -185,6 +185,53 @@ export interface AnnualIncomeSummary {
   }>;
 }
 
+export type AssetHoldingType = 'mutual_fund' | 'jp_stock' | 'us_stock';
+
+export interface AssetHolding {
+  type: AssetHoldingType;
+  name: string;
+  code: string;
+  account: string;
+  valueJpy: number;
+  dayPnlJpy: number;
+  costJpy: number | null;
+  unrealizedPnlJpy: number | null;
+  unrealizedPnlPct: number | null;
+  weightPct: number | null;
+}
+
+export interface AssetHistoryPoint {
+  date: string; // YYYY-MM-DD
+  cashPool: number;
+  brokerageCash: number;
+  mutualFund: number;
+  jpStock: number;
+  usStock: number;
+  investmentTotal: number;
+  totalAssets: number;
+  dayPnl: number | null;
+}
+
+export interface AssetOverview {
+  hasData: boolean;
+  latestDate: string | null;
+  sourceGeneratedAt: string | null;
+  cashPool: number; // リアルタイム現金プール
+  brokerageCash: number; // 証券口座内買付余力
+  mutualFund: number; // 投資信託評価額
+  jpStock: number; // 国内株評価額
+  usStock: number; // 米国株評価額
+  investmentTotal: number; // 投資評価額合計 (mutualFund + jpStock + usStock)
+  nisaTotal: number; // 証券口座合計 (investmentTotal + brokerageCash)
+  totalAssets: number; // 総資産 (cashPool + investmentTotal + brokerageCash)
+  dayPnl: number | null;
+  dayPnlPct: number | null;
+  unrealizedPnl: number | null;
+  unrealizedPnlPct: number | null;
+  holdings: AssetHolding[];
+  history: AssetHistoryPoint[];
+}
+
 export interface DashboardSummary {
   today: string; // YYYY-MM-DD (JST)
   currentYearMonth: string; // YYYY-MM
@@ -213,6 +260,7 @@ export interface DashboardSummary {
   unconfirmedOverdueSalaries: PlannedSalary[];
   cardSummaries: CardHoldSummary[];
   upcomingCashDebits: CashDebitScheduleItem[];
+  assets: AssetOverview;
   annualIncome: AnnualIncomeSummary;
   recentNames: {
     expense: string[];

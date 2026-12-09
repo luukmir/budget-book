@@ -5,6 +5,10 @@ import {
   CARD_SOURCES,
   type AnnualIncomeSummary,
   type AppSettings,
+  type AssetHistoryPoint,
+  type AssetHolding,
+  type AssetHoldingType,
+  type AssetOverview,
   type BalanceAdjustment,
   type CardHoldSummary,
   type CardSettlement,
@@ -96,6 +100,253 @@ interface RawSubscriptionRow {
   start_year_month: string;
   memo: string | null;
   created_at: Date;
+}
+
+interface RawAssetSnapshotRow {
+  date: string;
+  cash_pool: number;
+  brokerage_cash: number;
+  mutual_fund: number;
+  jp_stock: number;
+  us_stock: number;
+  investment_total: number;
+  total_assets: number;
+  day_pnl: number | null;
+  day_pnl_pct: number | null;
+  unrealized_pnl: number | null;
+  unrealized_pnl_pct: number | null;
+  holdings_json?: unknown;
+  source_generated_at: Date | null;
+  updated_at: Date;
+}
+
+export interface UpsertAssetSnapshotInput {
+  date: string; // YYYY-MM-DD
+  cashPool?: number;
+  brokerageCash: number;
+  mutualFund: number;
+  jpStock: number;
+  usStock: number;
+  dayPnl?: number | null;
+  dayPnlPct?: number | null;
+  unrealizedPnl?: number | null;
+  unrealizedPnlPct?: number | null;
+  holdings?: AssetHolding[];
+  sourceGeneratedAt?: string | null;
+}
+
+function toFiniteNumberOrNull(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function normalizeAssetHoldings(raw: unknown): AssetHolding[] {
+  if (!Array.isArray(raw)) return [];
+  const validTypes = new Set<AssetHoldingType>(['mutual_fund', 'jp_stock', 'us_stock']);
+  const result: AssetHolding[] = [];
+
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const type = obj.type as AssetHoldingType;
+    if (!validTypes.has(type)) continue;
+
+    const valueJpy = Math.round(Number(obj.valueJpy ?? obj.value_jpy ?? 0));
+    const dayPnlJpy = Math.round(Number(obj.dayPnlJpy ?? obj.day_pnl_jpy ?? 0));
+    const costRaw = toFiniteNumberOrNull(obj.costJpy ?? obj.cost_jpy);
+    const unrealizedPnlRaw = toFiniteNumberOrNull(obj.unrealizedPnlJpy ?? obj.unrealized_pnl_jpy);
+    const unrealizedPnlPct = toFiniteNumberOrNull(obj.unrealizedPnlPct ?? obj.unrealized_pnl_pct);
+    const weightPct = toFiniteNumberOrNull(obj.weightPct ?? obj.weight_pct);
+
+    result.push({
+      type,
+      name: String(obj.name ?? '').trim() || '不明な銘柄',
+      code: String(obj.code ?? '').trim(),
+      account: String(obj.account ?? '').trim(),
+      valueJpy: Number.isFinite(valueJpy) ? valueJpy : 0,
+      dayPnlJpy: Number.isFinite(dayPnlJpy) ? dayPnlJpy : 0,
+      costJpy: costRaw !== null ? Math.round(costRaw) : null,
+      unrealizedPnlJpy: unrealizedPnlRaw !== null ? Math.round(unrealizedPnlRaw) : null,
+      unrealizedPnlPct,
+      weightPct,
+    });
+  }
+
+  return result;
+}
+
+export async function upsertDailyAssetSnapshot(
+  input: UpsertAssetSnapshotInput
+): Promise<AssetHistoryPoint & { holdingsCount: number }> {
+  await runAutoSubscriptions(input.date);
+  await runAutoSettlements(input.date);
+
+  const cashPool =
+    input.cashPool !== undefined && Number.isFinite(input.cashPool)
+      ? Math.round(input.cashPool)
+      : await computeCurrentCashPool();
+
+  const brokerageCash = Math.max(0, Math.round(input.brokerageCash));
+  const mutualFund = Math.max(0, Math.round(input.mutualFund));
+  const jpStock = Math.max(0, Math.round(input.jpStock));
+  const usStock = Math.max(0, Math.round(input.usStock));
+  const investmentTotal = mutualFund + jpStock + usStock;
+  const totalAssets = cashPool + investmentTotal + brokerageCash;
+
+  const dayPnl = input.dayPnl !== undefined && input.dayPnl !== null ? Math.round(input.dayPnl) : null;
+  const dayPnlPct = toFiniteNumberOrNull(input.dayPnlPct);
+  const unrealizedPnl =
+    input.unrealizedPnl !== undefined && input.unrealizedPnl !== null
+      ? Math.round(input.unrealizedPnl)
+      : null;
+  const unrealizedPnlPct = toFiniteNumberOrNull(input.unrealizedPnlPct);
+  const holdings = normalizeAssetHoldings(input.holdings ?? []);
+  const sourceGeneratedAt =
+    input.sourceGeneratedAt && !Number.isNaN(Date.parse(input.sourceGeneratedAt))
+      ? new Date(input.sourceGeneratedAt).toISOString()
+      : null;
+
+  await pool.query(
+    `INSERT INTO daily_asset_snapshots (
+       date, cash_pool, brokerage_cash, mutual_fund, jp_stock, us_stock,
+       investment_total, total_assets, day_pnl, day_pnl_pct,
+       unrealized_pnl, unrealized_pnl_pct, holdings_json, source_generated_at, updated_at
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6,
+       $7, $8, $9, $10,
+       $11, $12, $13::jsonb, $14, NOW()
+     )
+     ON CONFLICT (date) DO UPDATE SET
+       cash_pool = EXCLUDED.cash_pool,
+       brokerage_cash = EXCLUDED.brokerage_cash,
+       mutual_fund = EXCLUDED.mutual_fund,
+       jp_stock = EXCLUDED.jp_stock,
+       us_stock = EXCLUDED.us_stock,
+       investment_total = EXCLUDED.investment_total,
+       total_assets = EXCLUDED.total_assets,
+       day_pnl = EXCLUDED.day_pnl,
+       day_pnl_pct = EXCLUDED.day_pnl_pct,
+       unrealized_pnl = EXCLUDED.unrealized_pnl,
+       unrealized_pnl_pct = EXCLUDED.unrealized_pnl_pct,
+       holdings_json = EXCLUDED.holdings_json,
+       source_generated_at = EXCLUDED.source_generated_at,
+       updated_at = NOW()`,
+    [
+      input.date,
+      cashPool,
+      brokerageCash,
+      mutualFund,
+      jpStock,
+      usStock,
+      investmentTotal,
+      totalAssets,
+      dayPnl,
+      dayPnlPct,
+      unrealizedPnl,
+      unrealizedPnlPct,
+      JSON.stringify(holdings),
+      sourceGeneratedAt,
+    ]
+  );
+
+  return {
+    date: input.date,
+    cashPool,
+    brokerageCash,
+    mutualFund,
+    jpStock,
+    usStock,
+    investmentTotal,
+    totalAssets,
+    dayPnl,
+    holdingsCount: holdings.length,
+  };
+}
+
+export async function getAssetOverview(currentCashPool: number): Promise<AssetOverview> {
+  const [historyRes, latestRes] = await Promise.all([
+    pool.query<RawAssetSnapshotRow>(
+      `SELECT date, cash_pool, brokerage_cash, mutual_fund, jp_stock, us_stock,
+              investment_total, total_assets, day_pnl, day_pnl_pct,
+              unrealized_pnl, unrealized_pnl_pct, source_generated_at, updated_at
+       FROM daily_asset_snapshots
+       ORDER BY date ASC`
+    ),
+    pool.query<RawAssetSnapshotRow>(
+      `SELECT date, cash_pool, brokerage_cash, mutual_fund, jp_stock, us_stock,
+              investment_total, total_assets, day_pnl, day_pnl_pct,
+              unrealized_pnl, unrealized_pnl_pct, holdings_json, source_generated_at, updated_at
+       FROM daily_asset_snapshots
+       ORDER BY date DESC
+       LIMIT 1`
+    ),
+  ]);
+
+  const history: AssetHistoryPoint[] = historyRes.rows.map((r) => ({
+    date: r.date,
+    cashPool: Number(r.cash_pool),
+    brokerageCash: Number(r.brokerage_cash),
+    mutualFund: Number(r.mutual_fund),
+    jpStock: Number(r.jp_stock),
+    usStock: Number(r.us_stock),
+    investmentTotal: Number(r.investment_total),
+    totalAssets: Number(r.total_assets),
+    dayPnl: r.day_pnl !== null ? Number(r.day_pnl) : null,
+  }));
+
+  const latest = latestRes.rows[0];
+  if (!latest) {
+    return {
+      hasData: false,
+      latestDate: null,
+      sourceGeneratedAt: null,
+      cashPool: currentCashPool,
+      brokerageCash: 0,
+      mutualFund: 0,
+      jpStock: 0,
+      usStock: 0,
+      investmentTotal: 0,
+      nisaTotal: 0,
+      totalAssets: currentCashPool,
+      dayPnl: null,
+      dayPnlPct: null,
+      unrealizedPnl: null,
+      unrealizedPnlPct: null,
+      holdings: [],
+      history: [],
+    };
+  }
+
+  const brokerageCash = Number(latest.brokerage_cash);
+  const mutualFund = Number(latest.mutual_fund);
+  const jpStock = Number(latest.jp_stock);
+  const usStock = Number(latest.us_stock);
+  const investmentTotal = mutualFund + jpStock + usStock;
+  const nisaTotal = investmentTotal + brokerageCash;
+  const totalAssets = currentCashPool + nisaTotal;
+
+  return {
+    hasData: true,
+    latestDate: latest.date,
+    sourceGeneratedAt: latest.source_generated_at
+      ? latest.source_generated_at.toISOString()
+      : latest.updated_at.toISOString(),
+    cashPool: currentCashPool,
+    brokerageCash,
+    mutualFund,
+    jpStock,
+    usStock,
+    investmentTotal,
+    nisaTotal,
+    totalAssets,
+    dayPnl: latest.day_pnl !== null ? Number(latest.day_pnl) : null,
+    dayPnlPct: latest.day_pnl_pct !== null ? Number(latest.day_pnl_pct) : null,
+    unrealizedPnl: latest.unrealized_pnl !== null ? Number(latest.unrealized_pnl) : null,
+    unrealizedPnlPct: latest.unrealized_pnl_pct !== null ? Number(latest.unrealized_pnl_pct) : null,
+    holdings: normalizeAssetHoldings(latest.holdings_json),
+    history,
+  };
 }
 
 export function computeSubscriptionNextBillingYm(
@@ -998,6 +1249,7 @@ export async function buildDashboardSummary(options?: {
   }
 
   const unconfirmedOverdueSalaries = getOverdueUnconfirmedSalaries(plannedSalaries, today);
+  const assets = await getAssetOverview(cashPool);
 
   return {
     today,
@@ -1027,6 +1279,7 @@ export async function buildDashboardSummary(options?: {
     unconfirmedOverdueSalaries,
     cardSummaries,
     upcomingCashDebits,
+    assets,
     annualIncome,
     recentNames: {
       expense: recentExpenseNames,

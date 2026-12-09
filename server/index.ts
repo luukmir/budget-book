@@ -10,14 +10,17 @@ import {
   buildDashboardSummary,
   computeCurrentCashPool,
   getAllAllocatedExpenses,
+  getAssetOverview,
   getSettings,
   listSubscriptions,
   mapAdjustment,
   mapIncome,
   mapPlannedSalary,
   mapSettlement,
+  normalizeAssetHoldings,
   runAutoSettlements,
   runAutoSubscriptions,
+  upsertDailyAssetSnapshot,
 } from './accounting.js';
 import {
   calculateCardDueDate,
@@ -1057,16 +1060,99 @@ app.delete('/api/subscriptions/:id', async (c) => {
   }
 });
 
+// Asset portfolio overview & daily snapshot history
+app.get('/api/assets', async (c) => {
+  await runAutoSubscriptions();
+  await runAutoSettlements();
+  const cashPool = await computeCurrentCashPool();
+  const assets = await getAssetOverview(cashPool);
+  return c.json(assets);
+});
+
+// Upsert daily asset snapshot (accepts nisa-daily-report JSON directly or normalized fields)
+app.post('/api/assets/snapshot', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body || typeof body !== 'object') {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+
+  const dateRaw = String(body.date ?? body.report_date ?? getTodayJST()).trim();
+  if (!DATE_RE.test(dateRaw)) {
+    return c.json({ error: 'date must be YYYY-MM-DD' }, 400);
+  }
+
+  const allocation = (body.allocation && typeof body.allocation === 'object'
+    ? body.allocation
+    : {}) as Record<string, unknown>;
+  const summary = (body.summary && typeof body.summary === 'object'
+    ? body.summary
+    : {}) as Record<string, unknown>;
+
+  const mutualFund = Number(body.mutualFund ?? allocation.mutual_fund_jpy ?? 0);
+  const jpStock = Number(body.jpStock ?? allocation.jp_stock_jpy ?? 0);
+  const usStock = Number(body.usStock ?? allocation.us_stock_jpy ?? 0);
+  const brokerageCash = Number(
+    body.brokerageCash ?? allocation.cash_jpy ?? summary.cash_jpy ?? 0
+  );
+
+  if (
+    !Number.isFinite(mutualFund) ||
+    !Number.isFinite(jpStock) ||
+    !Number.isFinite(usStock) ||
+    !Number.isFinite(brokerageCash)
+  ) {
+    return c.json({ error: 'Invalid numeric asset values' }, 400);
+  }
+
+  const explicitCashPool =
+    body.cashPool !== undefined && body.cashPool !== null ? Number(body.cashPool) : undefined;
+  const dayPnlRaw = body.dayPnl ?? summary.day_pnl_jpy ?? null;
+  const dayPnlPctRaw = body.dayPnlPct ?? summary.day_pnl_pct ?? null;
+  const unrealizedPnlRaw = body.unrealizedPnl ?? summary.unrealized_pnl_jpy ?? null;
+  const unrealizedPnlPctRaw = body.unrealizedPnlPct ?? summary.unrealized_pnl_pct ?? null;
+  const sourceGeneratedAtRaw = body.sourceGeneratedAt ?? body.generated_at ?? null;
+
+  const snapshot = await upsertDailyAssetSnapshot({
+    date: dateRaw,
+    cashPool:
+      explicitCashPool !== undefined && Number.isFinite(explicitCashPool)
+        ? explicitCashPool
+        : undefined,
+    brokerageCash,
+    mutualFund,
+    jpStock,
+    usStock,
+    dayPnl: dayPnlRaw !== null && Number.isFinite(Number(dayPnlRaw)) ? Number(dayPnlRaw) : null,
+    dayPnlPct:
+      dayPnlPctRaw !== null && Number.isFinite(Number(dayPnlPctRaw))
+        ? Number(dayPnlPctRaw)
+        : null,
+    unrealizedPnl:
+      unrealizedPnlRaw !== null && Number.isFinite(Number(unrealizedPnlRaw))
+        ? Number(unrealizedPnlRaw)
+        : null,
+    unrealizedPnlPct:
+      unrealizedPnlPctRaw !== null && Number.isFinite(Number(unrealizedPnlPctRaw))
+        ? Number(unrealizedPnlPctRaw)
+        : null,
+    holdings: normalizeAssetHoldings(body.holdings ?? []),
+    sourceGeneratedAt: sourceGeneratedAtRaw ? String(sourceGeneratedAtRaw) : null,
+  });
+
+  return c.json({ ok: true, snapshot });
+});
+
 // Data export (JSON / CSV)
 app.get('/api/export', async (c) => {
   const format = c.req.query('format') ?? 'json';
-  const [settings, allocated, incRes, psRes, adjRes, subscriptions] = await Promise.all([
+  const [settings, allocated, incRes, psRes, adjRes, subscriptions, assetSnapRes] = await Promise.all([
     getSettings(),
     getAllAllocatedExpenses(),
     pool.query('SELECT id, category, name, amount, date, planned_salary_id, memo, created_at FROM incomes ORDER BY date DESC, id DESC'),
     pool.query('SELECT id, year_month, label, hourly_rate, hours, extra_allowance, status, confirmed_income_id, created_at FROM planned_salaries ORDER BY year_month DESC, id ASC'),
     pool.query('SELECT id, date, expected_balance, actual_balance, delta, note, created_at FROM balance_adjustments ORDER BY date DESC, id DESC'),
     listSubscriptions(),
+    pool.query('SELECT * FROM daily_asset_snapshots ORDER BY date DESC'),
   ]);
 
   const incomes = incRes.rows.map(mapIncome);
@@ -1100,6 +1186,7 @@ app.get('/api/export', async (c) => {
     settlements: allocated.settlements,
     adjustments,
     subscriptions,
+    assetSnapshots: assetSnapRes.rows,
   });
 });
 

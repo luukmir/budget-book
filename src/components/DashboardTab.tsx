@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { CardHoldSummary, DashboardSummary } from '../../shared/types';
 import { formatDateShort, formatYearMonth, formatYen } from '../lib/format';
+import { AssetSummarySection } from './AssetSummarySection';
 
 interface DashboardTabProps {
   data: DashboardSummary;
@@ -428,6 +429,9 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Asset Portfolio & Daily Net Worth Trend */}
+      <AssetSummarySection assets={data.assets} />
 
       {/* Annual Income Tracker */}
       <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3">
