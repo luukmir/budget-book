@@ -49,8 +49,10 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
   const [saving, setSaving] = useState(false);
 
   const [confirmTarget, setConfirmTarget] = useState<PlannedSalary | null>(null);
+  const [confirmName, setConfirmName] = useState('');
   const [confirmAmountStr, setConfirmAmountStr] = useState('');
   const [confirmDate, setConfirmDate] = useState(today);
+  const [confirmMemo, setConfirmMemo] = useState('');
   const [confirming, setConfirming] = useState(false);
 
   const load = async () => {
@@ -157,22 +159,6 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
     }
   };
 
-  const adjustHoursQuick = async (item: PlannedSalary, deltaHours: number) => {
-    const nextHours = Math.max(0, Math.round((item.hours + deltaHours) * 100) / 100);
-    try {
-      await api.updatePlannedSalary(item.id, {
-        label: item.label,
-        hourlyRate: item.hourlyRate,
-        hours: nextHours,
-        extraAllowance: item.extraAllowance,
-      });
-      await load();
-      onChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '更新に失敗しました');
-    }
-  };
-
   const handleDelete = async (item: PlannedSalary) => {
     if (!window.confirm(`「${item.label}」を削除しますか？`)) return;
     await api.deletePlannedSalary(item.id);
@@ -195,27 +181,38 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
 
   const openConfirmModal = (item: PlannedSalary) => {
     setConfirmTarget(item);
-    setConfirmAmountStr(String(item.estimatedAmount));
+    setConfirmName(item.label);
+    setConfirmAmountStr(item.estimatedAmount > 0 ? String(item.estimatedAmount) : '');
     setConfirmDate(today);
+    setConfirmMemo('');
+    setError(null);
   };
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!confirmTarget) return;
     const actualAmount = Number(confirmAmountStr.replace(/[^\d]/g, ''));
-    if (!actualAmount || actualAmount <= 0) return;
+    if (!actualAmount || actualAmount <= 0) {
+      setError('確定金額を1円以上で入力してください');
+      return;
+    }
     setConfirming(true);
+    setError(null);
     try {
       await api.confirmPlannedSalary(confirmTarget.id, {
         actualAmount,
         date: confirmDate,
+        name: confirmName.trim() || confirmTarget.label,
+        memo: confirmMemo.trim() || null,
       });
       setConfirmTarget(null);
-      setMessage(`「${confirmTarget.label}」を給料枠で入金確定しました`);
+      setMessage(
+        `「${confirmName.trim() || confirmTarget.label}」${formatYen(actualAmount)} を給料枠として現金残高へ反映しました`
+      );
       await load();
       onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '確定に失敗しました');
+      setError(err instanceof Error ? err.message : '反映に失敗しました');
     } finally {
       setConfirming(false);
     }
@@ -233,7 +230,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
           <ChevronLeft className="w-4 h-4" />
         </button>
         <div className="text-center">
-          <div className="text-sm font-bold text-neutral-900">{formatYearMonth(yearMonth)} の予定給料</div>
+          <div className="text-sm font-bold text-neutral-900">{formatYearMonth(yearMonth)} の給料予定</div>
         </div>
         <button
           type="button"
@@ -248,7 +245,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
       <section className="rounded-2xl bg-white border border-neutral-200 p-4">
         <div className="flex items-end justify-between">
           <div>
-            <div className="text-xs text-neutral-500">予定給料 合計（未確定）</div>
+            <div className="text-xs text-neutral-500">給料予定 合計（未確定）</div>
             <div className="text-3xl font-bold tabular-nums text-neutral-900 mt-0.5">
               {formatYen(plannedTotal)}
             </div>
@@ -270,7 +267,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
             className="flex-1 py-2.5 px-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition"
           >
             <Plus className="w-4 h-4" />
-            予定給料を追加
+            給料予定を追加
           </button>
           <button
             type="button"
@@ -302,7 +299,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
         >
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-bold text-neutral-900">
-              {editingId ? '予定給料を編集' : '予定給料を追加'}
+              {editingId ? '給料予定を編集' : '給料予定を追加'}
             </h3>
             <button
               type="button"
@@ -388,7 +385,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
       ) : items.length === 0 ? (
         <div className="rounded-2xl bg-white border border-neutral-200 p-8 text-center">
           <Clock className="w-7 h-7 text-neutral-300 mx-auto mb-2" />
-          <p className="text-sm text-neutral-600">{formatYearMonth(yearMonth)} の予定給料はまだありません</p>
+          <p className="text-sm text-neutral-600">{formatYearMonth(yearMonth)} の給料予定はまだありません</p>
           <p className="text-xs text-neutral-400 mt-1">
             ラベル・時給・時間を登録すると概算額が買付余力に反映されます
           </p>
@@ -437,8 +434,8 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
                       <div className="text-[11px] text-emerald-700 mt-1 tabular-nums">
                         実振込 {formatYen(item.confirmedAmount)}
                         {item.confirmedDate
-                          ? `（${formatDateShort(item.confirmedDate)} 現金プール反映済・重複なし）`
-                          : '（現金プール反映済）'}
+                          ? `（${formatDateShort(item.confirmedDate)} 現金残高反映済・重複なし）`
+                          : '（現金残高反映済）'}
                       </div>
                     )}
                   </div>
@@ -455,63 +452,34 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
 
                 {!confirmed && (
                   <div className="flex items-center justify-between gap-2 pt-2 border-t border-neutral-100">
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => adjustHoursQuick(item, -0.5)}
-                        className="px-2 py-1 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-[11px] text-neutral-700 tabular-nums"
-                      >
-                        -0.5h
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => adjustHoursQuick(item, 0.5)}
-                        className="px-2 py-1 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-[11px] text-neutral-700 tabular-nums"
-                      >
-                        +0.5h
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => adjustHoursQuick(item, 1)}
-                        className="px-2 py-1 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-[11px] text-neutral-700 tabular-nums"
-                      >
-                        +1h
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => adjustHoursQuick(item, 4)}
-                        className="px-2 py-1 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-[11px] text-neutral-700 tabular-nums"
-                      >
-                        +4h
-                      </button>
-                    </div>
-
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => openEditForm(item)}
-                        className="p-2 rounded-lg bg-neutral-100 text-neutral-600 hover:text-neutral-900"
+                        className="px-2.5 py-1.5 rounded-lg bg-neutral-100 text-neutral-600 hover:text-neutral-900 text-xs flex items-center gap-1"
                         aria-label="編集"
                       >
                         <Edit3 className="w-3.5 h-3.5" />
+                        編集
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDelete(item)}
-                        className="p-2 rounded-lg bg-neutral-100 text-neutral-500 hover:text-red-600"
+                        className="p-1.5 rounded-lg bg-neutral-100 text-neutral-500 hover:text-red-600"
                         aria-label="削除"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => openConfirmModal(item)}
-                        className="px-3 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-semibold flex items-center gap-1"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        入金確定
-                      </button>
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openConfirmModal(item)}
+                      className="px-3.5 py-1.5 rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      確定金額を反映
+                    </button>
                   </div>
                 )}
               </div>
@@ -520,7 +488,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
         </div>
       )}
 
-      {/* Confirm Modal */}
+      {/* Confirm Modal (手入力で確定金額を給料収入として現金残高へ反映) */}
       {confirmTarget && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-[2px]"
@@ -535,10 +503,10 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-base font-bold text-neutral-900">
-                  「{confirmTarget.label}」を入金確定
+                  「{confirmTarget.label}」の確定金額を反映
                 </h3>
                 <p className="text-xs text-neutral-500">
-                  「給料枠」として現金プールに加算し、予定から確定へ切り替えます
+                  給料枠の収入として現金残高に加算し、この給料予定を確定済みにします
                 </p>
               </div>
               <button
@@ -551,39 +519,83 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs text-neutral-500 mb-1">
-                実際の振込金額（概算 {formatYen(confirmTarget.estimatedAmount)}・変更可）
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-xs text-neutral-500">確定金額（円）</label>
+                {confirmTarget.estimatedAmount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmAmountStr(String(confirmTarget.estimatedAmount))}
+                    className="text-[11px] text-neutral-500 hover:text-neutral-900 underline tabular-nums"
+                  >
+                    概算 {formatYen(confirmTarget.estimatedAmount)} を入力
+                  </button>
+                )}
+              </div>
               <div className="flex items-center bg-[#f6f7f9] border border-neutral-200 focus-within:border-neutral-900 focus-within:bg-white rounded-xl px-3.5 py-2.5">
                 <span className="text-lg font-bold text-neutral-400 mr-1.5">¥</span>
                 <input
                   type="text"
                   inputMode="numeric"
+                  pattern="[0-9]*"
+                  autoFocus
                   value={confirmAmountStr}
                   onChange={(e) => setConfirmAmountStr(e.target.value.replace(/[^\d]/g, ''))}
-                  className="w-full bg-transparent text-xl font-bold tabular-nums text-neutral-900 outline-none"
+                  placeholder="0"
+                  className="w-full bg-transparent text-2xl font-bold tabular-nums text-neutral-900 outline-none placeholder:text-neutral-300"
                 />
+                {confirmAmountStr && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmAmountStr('')}
+                    className="text-xs px-2 py-1 rounded-md bg-neutral-200 text-neutral-600 hover:text-neutral-900 shrink-0"
+                  >
+                    クリア
+                  </button>
+                )}
               </div>
             </div>
 
             <div>
-              <label className="block text-xs text-neutral-500 mb-1">
-                入金日（23日以前でも重複せず切り替わります）
-              </label>
+              <label className="block text-xs text-neutral-500 mb-1">収入名（履歴に表示）</label>
               <input
-                type="date"
-                value={confirmDate}
-                onChange={(e) => setConfirmDate(e.target.value)}
-                className="block w-full min-w-0 max-w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2 text-xs text-neutral-900"
+                type="text"
+                value={confirmName}
+                onChange={(e) => setConfirmName(e.target.value)}
+                placeholder={confirmTarget.label}
+                className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 focus:border-neutral-900 focus:bg-white px-3 py-2 text-sm text-neutral-900 outline-none"
               />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="min-w-0">
+                <label className="block text-xs text-neutral-500 mb-1">入金日</label>
+                <input
+                  type="date"
+                  value={confirmDate}
+                  onChange={(e) => setConfirmDate(e.target.value)}
+                  className="block w-full min-w-0 max-w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2 text-xs text-neutral-900"
+                />
+              </div>
+              <div className="min-w-0">
+                <label className="block text-xs text-neutral-500 mb-1">メモ（任意）</label>
+                <input
+                  type="text"
+                  value={confirmMemo}
+                  onChange={(e) => setConfirmMemo(e.target.value)}
+                  placeholder="任意メモ"
+                  className="block w-full min-w-0 rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2 text-xs text-neutral-900 outline-none"
+                />
+              </div>
             </div>
 
             <button
               type="submit"
-              disabled={confirming}
+              disabled={confirming || !Number(confirmAmountStr)}
               className="w-full py-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-sm transition disabled:opacity-40"
             >
-              {confirming ? '処理中...' : '給料として現金プールへ反映する'}
+              {confirming
+                ? '反映中...'
+                : `現金残高へ反映${Number(confirmAmountStr) ? `（+${formatYen(Number(confirmAmountStr))}）` : ''}`}
             </button>
           </form>
         </div>

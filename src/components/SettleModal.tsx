@@ -81,7 +81,7 @@ export const SettleModal: React.FC<SettleModalProps> = ({
               {cardSummary.card.label} を精算
             </h2>
             <p className="text-xs text-neutral-500">
-              現金プールからカード利用分を精算します（次回引落分の精算では買付余力は変わりません）
+              現金残高からカード利用分を精算します（次回引落分の精算では買付余力は変わりません）
             </p>
           </div>
           <button

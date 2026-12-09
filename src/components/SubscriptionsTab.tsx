@@ -12,8 +12,10 @@ import {
   X,
 } from 'lucide-react';
 import {
-  EXPENSE_SOURCES,
+  CARD_SOURCES,
+  isCardSource,
   SOURCE_LABELS,
+  WALLET_SOURCES,
   type ExpenseSource,
   type Subscription,
   type SubscriptionCycle,
@@ -57,6 +59,8 @@ const POPULAR_TEMPLATES: Array<{
 
 const SOURCE_BADGE: Record<ExpenseSource, string> = {
   cash: 'bg-neutral-100 text-neutral-700 border-neutral-200',
+  paypay: 'bg-rose-50 text-rose-700 border-rose-200',
+  suica: 'bg-lime-50 text-lime-800 border-lime-200',
   smbc: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   jcb: 'bg-blue-50 text-blue-700 border-blue-200',
   view: 'bg-purple-50 text-purple-700 border-purple-200',
@@ -186,11 +190,11 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         ? baseYm
         : `${String(r.billingMonth >= baseM ? baseY : baseY + 1).padStart(4, '0')}-${String(r.billingMonth).padStart(2, '0')}`;
 
-    if (r.source === 'cash') {
+    if (!isCardSource(r.source)) {
       const debitDate = getSubscriptionCashDebitDate(r.billingDay, targetYm);
       return debitDate <= today
-        ? `${formatDateShort(debitDate)} 付で現金プールから即時減算`
-        : `${formatDateShort(debitDate)} に現金プールから自動減算予定`;
+        ? `${formatDateShort(debitDate)} 付で${SOURCE_LABELS[r.source]}から即時減算`
+        : `${formatDateShort(debitDate)} に${SOURCE_LABELS[r.source]}から自動減算予定`;
     }
 
     const due = getSubscriptionCardDueDate(r.source, targetYm);
@@ -215,7 +219,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
       amount: Number(r.amountStr.replace(/[^\d]/g, '')),
       cycle: r.cycle,
       billingMonth: r.cycle === 'yearly' ? r.billingMonth : null,
-      billingDay: r.source === 'cash' ? r.billingDay : null,
+      billingDay: !isCardSource(r.source) ? r.billingDay : null,
       source: r.source,
     }));
 
@@ -264,7 +268,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         amount: Number(editAmountStr.replace(/[^\d]/g, '')),
         cycle: editCycle,
         billingMonth: editCycle === 'yearly' ? editBillingMonth : null,
-        billingDay: editSource === 'cash' ? editBillingDay : null,
+        billingDay: !isCardSource(editSource) ? editBillingDay : null,
         source: editSource,
         syncCurrentMonth: editSyncCurrentMonth,
       });
@@ -344,7 +348,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         <p className="text-[11px] text-neutral-500 mt-2.5 leading-relaxed">
           毎月分・該当月の年額分を自動で支出に計上します。カード払いは
           <strong className="text-neutral-800">登録月の翌月支払日（土日祝は翌平日）</strong>
-          、現金払いは<strong className="text-neutral-800">指定日</strong>に現金プールから自動減算されます。
+          、現金払いは<strong className="text-neutral-800">指定日</strong>に現金残高から自動減算されます。
         </p>
 
         <button
@@ -499,14 +503,14 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                 </div>
 
                 <div className="grid grid-cols-2 gap-1.5">
-                  {EXPENSE_SOURCES.map((src) => {
+                  {WALLET_SOURCES.flatMap((w, i) => [w, CARD_SOURCES[i]]).map((src) => {
                     const active = row.source === src;
                     return (
                       <button
                         key={src}
                         type="button"
                         onClick={() => updateRow(row.key, { source: src })}
-                        className={`py-1.5 px-2 rounded-lg text-[11px] border transition ${
+                        className={`py-1.5 px-2 rounded-lg text-[11px] border transition whitespace-nowrap ${
                           active
                             ? SOURCE_BADGE[src] + ' font-bold'
                             : 'bg-white border-neutral-200 text-neutral-500 hover:text-neutral-900'
@@ -518,10 +522,10 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                   })}
                 </div>
 
-                {row.source === 'cash' && (
+                {!isCardSource(row.source) && (
                   <div className="flex items-center justify-between gap-2 rounded-lg bg-white border border-neutral-200 px-2.5 py-1.5">
                     <span className="text-[11px] font-medium text-neutral-600">
-                      現金引き落とし日
+                      {SOURCE_LABELS[row.source]}引き落とし日
                     </span>
                     <select
                       value={row.billingDay}
@@ -569,7 +573,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                 今月分（{formatYearMonth(currentYearMonth)}）から対象にする
               </div>
               <div className="text-[11px] text-neutral-500">
-                カード払いは今月計上、現金払いは指定日に現金プールから自動減算されます（今月分を手動入力済みの場合はチェックを外すと来月から適用）
+                カード払いは今月計上、現金払いは指定日に現金残高から自動減算されます（今月分を手動入力済みの場合はチェックを外すと来月から適用）
               </div>
             </div>
           </label>
@@ -614,10 +618,10 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                     <span className="text-sm font-bold text-neutral-900 truncate">{sub.name}</span>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-700 font-medium">
                       {sub.cycle === 'yearly'
-                        ? sub.source === 'cash'
+                        ? !isCardSource(sub.source)
                           ? `毎年 ${sub.billingMonth}月${sub.billingDay ?? 1}日`
                           : `毎年 ${sub.billingMonth}月`
-                        : sub.source === 'cash'
+                        : !isCardSource(sub.source)
                           ? `毎月 ${sub.billingDay ?? 1}日`
                           : '毎月'}
                     </span>
@@ -793,12 +797,12 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
             <div>
               <label className="block text-xs text-neutral-500 mb-1">使用する財源</label>
               <div className="grid grid-cols-2 gap-1.5">
-                {EXPENSE_SOURCES.map((src) => (
+                {WALLET_SOURCES.flatMap((w, i) => [w, CARD_SOURCES[i]]).map((src) => (
                   <button
                     key={src}
                     type="button"
                     onClick={() => setEditSource(src)}
-                    className={`py-2 px-2 rounded-xl text-xs border ${
+                    className={`py-2 px-2 rounded-xl text-xs border whitespace-nowrap ${
                       editSource === src
                         ? SOURCE_BADGE[src] + ' font-bold'
                         : 'bg-white border-neutral-200 text-neutral-500'
@@ -810,10 +814,10 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
               </div>
             </div>
 
-            {editSource === 'cash' && (
+            {!isCardSource(editSource) && (
               <div>
                 <label className="block text-xs text-neutral-500 mb-1">
-                  現金引き落とし日（指定日に現金プールから自動減算）
+                  {SOURCE_LABELS[editSource]}引き落とし日（指定日に残高から自動減算）
                 </label>
                 <select
                   value={editBillingDay}

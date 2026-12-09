@@ -39,6 +39,12 @@
   padding-top: calc(env(safe-area-inset-top, 0px) + 12px);
 }
 
+@media (display-mode: standalone) {
+  .safe-top {
+    padding-top: calc(env(safe-area-inset-top, 0px) + 28px);
+  }
+}
+
 .safe-bottom {
   padding-bottom: max(env(safe-area-inset-bottom, 0px), 10px);
 }

@@ -545,6 +545,7 @@ describe('Japanese bank holidays & card due dates', () => {
         subscriptionId: 2,
         name: 'ジム',
         amount: 7700,
+        source: 'cash',
         debitDate: '2026-12-15',
         billingDay: 15,
         cycle: 'monthly',
@@ -553,6 +554,7 @@ describe('Japanese bank holidays & card due dates', () => {
         subscriptionId: 5,
         name: '年額12月現金',
         amount: 12000,
+        source: 'cash',
         debitDate: '2026-12-25',
         billingDay: 25,
         cycle: 'yearly',
@@ -561,6 +563,7 @@ describe('Japanese bank holidays & card due dates', () => {
         subscriptionId: 1,
         name: '家賃',
         amount: 60000,
+        source: 'cash',
         debitDate: '2026-12-27',
         billingDay: 27,
         cycle: 'monthly',
@@ -579,5 +582,173 @@ describe('Japanese bank holidays & card due dates', () => {
         [{ yearMonth: '2026-12', estimatedAmount: 100000, status: 'planned' }]
       )
     ).toEqual({ dueDate: '2026-12-15', shortfall: 2700 });
+  });
+
+  it('allocates FIFO settlements across both regular card expenses and View->Suica charges, while treating PayPay/Suica expenses as immediate', () => {
+    const now = new Date();
+    const res = allocateCardSettlements(
+      [
+        {
+          id: 1,
+          name: 'PayPayランチ',
+          amount: 1200,
+          source: 'paypay',
+          date: '2026-12-03',
+          due_date: null,
+          memo: null,
+          created_at: now,
+        },
+        {
+          id: 2,
+          name: 'Suica電車',
+          amount: 420,
+          source: 'suica',
+          date: '2026-12-04',
+          due_date: null,
+          memo: null,
+          created_at: now,
+        },
+        {
+          id: 3,
+          name: 'View通常利用',
+          amount: 2000,
+          source: 'view',
+          date: '2026-12-02',
+          due_date: '2027-01-04',
+          memo: null,
+          created_at: now,
+        },
+      ],
+      { smbc: 0, jcb: 0, view: 3500 },
+      [
+        {
+          id: 10,
+          target_wallet: 'suica',
+          funding_source: 'view',
+          amount: 3000,
+          date: '2026-12-04',
+          due_date: '2027-01-04',
+          memo: 'オートチャージ',
+          created_at: now,
+        },
+        {
+          id: 11,
+          target_wallet: 'suica',
+          funding_source: 'view',
+          amount: 5000,
+          date: '2026-12-08',
+          due_date: '2027-02-04',
+          memo: null,
+          created_at: now,
+        },
+        {
+          id: 12,
+          target_wallet: 'paypay',
+          funding_source: 'cash',
+          amount: 10000,
+          date: '2026-12-05',
+          due_date: null,
+          memo: null,
+          created_at: now,
+        },
+        {
+          id: 13,
+          target_wallet: 'paypay',
+          funding_source: 'direct',
+          amount: 1500,
+          date: '2026-12-06',
+          due_date: null,
+          memo: 'ポイント',
+          created_at: now,
+        },
+      ]
+    );
+
+    // PayPay & Suica expenses are immediately settled and do not add to card holds
+    expect(res.expenses.find((e) => e.id === 1)!.isSettled).toBe(true);
+    expect(res.expenses.find((e) => e.id === 2)!.isSettled).toBe(true);
+
+    // View card had 2000 (12/02 due 1/4) + 3000 (12/04 Suica charge due 1/4) + 5000 (12/08 Suica charge due 2/4)
+    // Settled 3500 FIFO -> expense #3 fully settled (2000), transfer #10 partially settled (1500/3000), transfer #11 unsettled (0/5000)
+    expect(res.expenses.find((e) => e.id === 3)!.isSettled).toBe(true);
+    const tr10 = res.transfers.find((t) => t.id === 10)!;
+    const tr11 = res.transfers.find((t) => t.id === 11)!;
+    const tr12 = res.transfers.find((t) => t.id === 12)!;
+    const tr13 = res.transfers.find((t) => t.id === 13)!;
+
+    expect(tr10.settledAmount).toBe(1500);
+    expect(tr10.isSettled).toBe(false);
+    expect(tr11.settledAmount).toBe(0);
+    expect(tr11.isSettled).toBe(false);
+    expect(tr12.isSettled).toBe(true);
+    expect(tr13.isSettled).toBe(true);
+
+    // Remaining unsettled on View card: 1500 due 2027-01-04 + 5000 due 2027-02-04 = 6500
+    expect(res.totalUnsettledByCard.view).toBe(6500);
+
+    const { cardSummaries, totalCardHold } = summarizeCardHolds(
+      res.unsettledByCard,
+      res.totalUnsettledByCard,
+      '2026-12-09'
+    );
+    const viewSummary = cardSummaries.find((c) => c.card.id === 'view')!;
+    expect(viewSummary.nextPaymentDate).toBe('2027-01-04');
+    expect(viewSummary.nextPaymentAmount).toBe(1500);
+    expect(viewSummary.laterPaymentAmount).toBe(5000);
+    expect(totalCardHold).toBe(1500);
+  });
+
+  it('treats paypay and suica subscriptions as immediate wallet debits on billingDay', () => {
+    const paypaySub = {
+      cycle: 'monthly' as const,
+      billingMonth: null,
+      billingDay: 20,
+      source: 'paypay' as const,
+      startYearMonth: '2026-12',
+    };
+    expect(getSubscriptionPostingDateIfDue(paypaySub, '2026-12', '2026-12-19')).toBeNull();
+    expect(getSubscriptionPostingDateIfDue(paypaySub, '2026-12', '2026-12-20')).toEqual({
+      expenseDate: '2026-12-20',
+      dueDate: null,
+    });
+
+    const upcoming = computeUpcomingCashDebits(
+      [
+        { id: 1, name: 'PayPay定額', amount: 980, ...paypaySub, active: true },
+        {
+          id: 2,
+          name: 'Suica定期',
+          amount: 5000,
+          cycle: 'monthly',
+          billingMonth: null,
+          billingDay: 25,
+          source: 'suica',
+          active: true,
+          startYearMonth: '2026-12',
+        },
+      ],
+      new Set(),
+      '2026-12-09'
+    );
+    expect(upcoming).toEqual([
+      {
+        subscriptionId: 1,
+        name: 'PayPay定額',
+        amount: 980,
+        source: 'paypay',
+        debitDate: '2026-12-20',
+        billingDay: 20,
+        cycle: 'monthly',
+      },
+      {
+        subscriptionId: 2,
+        name: 'Suica定期',
+        amount: 5000,
+        source: 'suica',
+        debitDate: '2026-12-25',
+        billingDay: 25,
+        cycle: 'monthly',
+      },
+    ]);
   });
 });

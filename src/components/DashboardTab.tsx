@@ -4,11 +4,10 @@ import {
   BellRing,
   ChevronLeft,
   ChevronRight,
-  Repeat,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
-import type { CardHoldSummary, DashboardSummary } from '../../shared/types';
+import { SOURCE_LABELS, type CardHoldSummary, type DashboardSummary } from '../../shared/types';
 import { formatDateShort, formatYearMonth, formatYen } from '../lib/format';
 import { AssetSummarySection } from './AssetSummarySection';
 
@@ -56,7 +55,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
 
   const StatusIcon = statusConfig.Icon;
 
-  const totalResources = Math.max(1, data.cashPool + data.plannedSalaryThisMonth);
+  const totalResources = Math.max(1, data.totalLiquidBalance + data.plannedSalaryThisMonth);
   const holdRatio = Math.min(100, Math.max(0, (data.totalDebitHold / totalResources) * 100));
   const bufferRatio = Math.min(
     100 - holdRatio,
@@ -81,7 +80,7 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                 給料の入金確定が未反映です（{data.unconfirmedOverdueSalaries.length}件）
               </div>
               <p className="text-[11px] text-amber-800/80 mt-0.5 leading-relaxed">
-                毎月23日の入金見込日を過ぎた予定給料があります。「入金確定」で現金プールへ反映してください。
+                毎月23日の入金見込日を過ぎた給料予定があります。「確定金額を反映」で現金残高へ反映してください。
               </p>
             </div>
           </div>
@@ -197,44 +196,74 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
         </div>
 
-        {/* Formula Breakdown */}
-        <div className="mt-4 pt-3.5 border-t border-neutral-100 grid grid-cols-3 gap-2">
-          <button
-            type="button"
-            onClick={onGoReconcile}
-            className="text-left rounded-lg p-1.5 hover:bg-neutral-50 transition"
-          >
-            <div className="text-[10px] text-neutral-500">現金プール</div>
-            <div className="font-bold tabular-nums text-sm text-neutral-900 mt-0.5">
-              {formatYen(data.cashPool)}
-            </div>
-            <div className="text-[10px] text-neutral-400">手元＋口座</div>
-          </button>
+        {/* Wallet Balances Breakdown (現金残高 / PayPay / Suica) */}
+        <div className="mt-3.5 pt-3 border-t border-neutral-100 space-y-1.5">
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              onClick={onGoReconcile}
+              className="text-left rounded-xl bg-[#f6f7f9] hover:bg-neutral-100 px-2.5 py-2 transition"
+            >
+              <div className="flex items-center gap-1 text-[10px] font-medium text-neutral-500">
+                <span className="w-1.5 h-1.5 rounded-full bg-neutral-500 shrink-0" />
+                現金残高
+              </div>
+              <div className="font-bold tabular-nums text-[15px] leading-tight text-neutral-900 mt-1 truncate">
+                {formatYen(data.cashPool)}
+              </div>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => onGoSalaryTab()}
-            className="text-left rounded-lg p-1.5 hover:bg-neutral-50 transition"
-          >
-            <div className="text-[10px] text-neutral-500">＋今月予定給料</div>
-            <div className="font-bold tabular-nums text-sm text-emerald-700 mt-0.5">
-              {formatYen(data.plannedSalaryThisMonth, true)}
-            </div>
-            <div className="text-[10px] text-neutral-400">23日見込</div>
-          </button>
+            <button
+              type="button"
+              onClick={onGoReconcile}
+              className="text-left rounded-xl bg-[#f6f7f9] hover:bg-neutral-100 px-2.5 py-2 transition"
+            >
+              <div className="flex items-center gap-1 text-[10px] font-medium text-neutral-500">
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 shrink-0" />
+                PayPay
+              </div>
+              <div className="font-bold tabular-nums text-[15px] leading-tight text-neutral-900 mt-1 truncate">
+                {formatYen(data.paypayBalance)}
+              </div>
+            </button>
 
-          <div className="text-left rounded-lg p-1.5">
-            <div className="text-[10px] text-neutral-500">−引き落とし拘束</div>
-            <div className="font-bold tabular-nums text-sm text-amber-700 mt-0.5">
-              -{formatYen(data.totalDebitHold)}
-            </div>
-            <div className="text-[10px] text-neutral-400">
-              {data.totalCashDebitHold > 0 ? 'カード＋現金引落' : '次回引落合計'}
+            <button
+              type="button"
+              onClick={onGoReconcile}
+              className="text-left rounded-xl bg-[#f6f7f9] hover:bg-neutral-100 px-2.5 py-2 transition"
+            >
+              <div className="flex items-center gap-1 text-[10px] font-medium text-neutral-500">
+                <span className="w-1.5 h-1.5 rounded-full bg-lime-600 shrink-0" />
+                Suica
+              </div>
+              <div className="font-bold tabular-nums text-[15px] leading-tight text-neutral-900 mt-1 truncate">
+                {formatYen(data.suicaBalance)}
+              </div>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => onGoSalaryTab()}
+              className="rounded-xl bg-[#f6f7f9] hover:bg-neutral-100 px-3 py-2 transition flex items-center justify-between gap-2"
+            >
+              <span className="text-[11px] font-medium text-neutral-500">給料予定</span>
+              <span className="font-bold tabular-nums text-sm text-emerald-700">
+                {formatYen(data.plannedSalaryThisMonth, true)}
+              </span>
+            </button>
+
+            <div className="rounded-xl bg-[#f6f7f9] px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-neutral-500">引落予定</span>
+              <span className="font-bold tabular-nums text-sm text-amber-700">
+                {data.totalDebitHold > 0 ? `-${formatYen(data.totalDebitHold)}` : formatYen(0)}
+              </span>
             </div>
           </div>
         </div>
 
-        <div className="mt-2 pt-2 border-t border-neutral-100 flex items-center justify-between text-[11px] text-neutral-500">
+        <div className="mt-2.5 pt-2 border-t border-neutral-100 flex items-center justify-between text-[11px] text-neutral-500">
           <span>
             手元余力（見込除く）:{' '}
             <strong
@@ -284,28 +313,6 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
           </div>
         </button>
       </section>
-
-      {/* Subscriptions Quick Link */}
-      <button
-        type="button"
-        onClick={onGoSubscriptionsTab}
-        className="w-full rounded-2xl bg-white border border-neutral-200 hover:border-neutral-300 px-4 py-3 flex items-center justify-between transition text-left"
-      >
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-xl bg-neutral-100 flex items-center justify-center text-neutral-700">
-            <Repeat className="w-4 h-4" />
-          </div>
-          <div>
-            <div className="text-xs font-semibold text-neutral-900">サブスク一括登録・管理</div>
-            <div className="text-[11px] text-neutral-500">
-              {data.activeSubscriptionCount > 0
-                ? `有効 ${data.activeSubscriptionCount}件（月額換算 ${formatYen(data.subscriptionMonthlyEquivalent)}）`
-                : '月額・年額サブスクをまとめて登録'}
-            </div>
-          </div>
-        </div>
-        <ChevronRight className="w-4 h-4 text-neutral-400" />
-      </button>
 
       {/* Credit Card & Cash Scheduled Debits */}
       <section className="rounded-2xl bg-white border border-neutral-200 overflow-hidden">
@@ -393,7 +400,10 @@ export const DashboardTab: React.FC<DashboardTabProps> = ({
                       <span className="font-medium text-neutral-800 tabular-nums shrink-0">
                         {formatDateShort(item.debitDate)}
                       </span>
-                      <span className="truncate">{item.name}</span>
+                      <span className="truncate">
+                        {item.name}
+                        {item.source !== 'cash' ? ` (${SOURCE_LABELS[item.source]})` : ''}
+                      </span>
                       <span className="tabular-nums text-neutral-600 shrink-0">
                         {formatYen(item.amount)}
                       </span>

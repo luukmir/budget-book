@@ -194,6 +194,7 @@ export const App: React.FC = () => {
                 today={dashboard.today}
                 refreshKey={refreshKey}
                 onEdit={openEdit}
+                onChanged={triggerRefresh}
               />
             )}
             {activeTab === 'recurring' && (
@@ -208,7 +209,7 @@ export const App: React.FC = () => {
                         : 'text-neutral-600 hover:text-neutral-900'
                     }`}
                   >
-                    予定給料（時給×時間）
+                    給料予定
                   </button>
                   <button
                     type="button"
@@ -314,7 +315,7 @@ export const App: React.FC = () => {
             }`}
           >
             <SlidersHorizontal className="w-5 h-5" />
-            <span className="text-[10px] font-semibold">棚卸・設定</span>
+            <span className="text-[10px] font-semibold">設定</span>
           </button>
         </div>
       </nav>
@@ -332,6 +333,7 @@ export const App: React.FC = () => {
           defaultExpenseSource={dashboard.settings.defaultExpenseSource}
           presets={presets}
           recentNames={dashboard.recentNames}
+          unconfirmedPlannedSalaries={dashboard.unconfirmedPlannedSalaries}
           initialTab={entryInitialTab}
           editTarget={editTarget}
         />

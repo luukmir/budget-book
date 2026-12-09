@@ -26,12 +26,24 @@ export async function initDb(): Promise<void> {
       CREATE TABLE IF NOT EXISTS app_settings (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         initial_cash_pool BIGINT NOT NULL DEFAULT 0,
+        initial_paypay_balance BIGINT NOT NULL DEFAULT 0,
+        initial_suica_balance BIGINT NOT NULL DEFAULT 0,
         safety_buffer BIGINT NOT NULL DEFAULT 0,
         auto_settle_cards BOOLEAN NOT NULL DEFAULT TRUE,
         default_expense_source TEXT NOT NULL DEFAULT 'smbc'
-          CHECK (default_expense_source IN ('cash', 'smbc', 'jcb', 'view')),
+          CHECK (default_expense_source IN ('cash', 'paypay', 'suica', 'smbc', 'jcb', 'view')),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+
+      ALTER TABLE app_settings
+        ADD COLUMN IF NOT EXISTS initial_paypay_balance BIGINT NOT NULL DEFAULT 0;
+      ALTER TABLE app_settings
+        ADD COLUMN IF NOT EXISTS initial_suica_balance BIGINT NOT NULL DEFAULT 0;
+      ALTER TABLE app_settings
+        DROP CONSTRAINT IF EXISTS app_settings_default_expense_source_check;
+      ALTER TABLE app_settings
+        ADD CONSTRAINT app_settings_default_expense_source_check
+        CHECK (default_expense_source IN ('cash', 'paypay', 'suica', 'smbc', 'jcb', 'view'));
 
       INSERT INTO app_settings (id) VALUES (1)
       ON CONFLICT (id) DO NOTHING;
@@ -53,12 +65,18 @@ export async function initDb(): Promise<void> {
         id SERIAL PRIMARY KEY,
         name TEXT NOT NULL,
         amount BIGINT NOT NULL CHECK (amount > 0),
-        source TEXT NOT NULL CHECK (source IN ('cash', 'smbc', 'jcb', 'view')),
+        source TEXT NOT NULL CHECK (source IN ('cash', 'paypay', 'suica', 'smbc', 'jcb', 'view')),
         date DATE NOT NULL,
         due_date DATE,
         memo TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+
+      ALTER TABLE expenses
+        DROP CONSTRAINT IF EXISTS expenses_source_check;
+      ALTER TABLE expenses
+        ADD CONSTRAINT expenses_source_check
+        CHECK (source IN ('cash', 'paypay', 'suica', 'smbc', 'jcb', 'view'));
 
       CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses (date DESC);
       CREATE INDEX IF NOT EXISTS idx_expenses_source_due ON expenses (source, due_date);
@@ -93,6 +111,7 @@ export async function initDb(): Promise<void> {
 
       CREATE TABLE IF NOT EXISTS balance_adjustments (
         id SERIAL PRIMARY KEY,
+        wallet TEXT NOT NULL DEFAULT 'cash' CHECK (wallet IN ('cash', 'paypay', 'suica')),
         date DATE NOT NULL,
         expected_balance BIGINT NOT NULL,
         actual_balance BIGINT NOT NULL,
@@ -101,7 +120,29 @@ export async function initDb(): Promise<void> {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
+      ALTER TABLE balance_adjustments
+        ADD COLUMN IF NOT EXISTS wallet TEXT NOT NULL DEFAULT 'cash';
+      ALTER TABLE balance_adjustments
+        DROP CONSTRAINT IF EXISTS balance_adjustments_wallet_check;
+      ALTER TABLE balance_adjustments
+        ADD CONSTRAINT balance_adjustments_wallet_check
+        CHECK (wallet IN ('cash', 'paypay', 'suica'));
+
       CREATE INDEX IF NOT EXISTS idx_balance_adjustments_date ON balance_adjustments (date DESC);
+
+      CREATE TABLE IF NOT EXISTS wallet_transfers (
+        id SERIAL PRIMARY KEY,
+        target_wallet TEXT NOT NULL CHECK (target_wallet IN ('paypay', 'suica')),
+        funding_source TEXT NOT NULL CHECK (funding_source IN ('cash', 'view', 'smbc', 'jcb', 'direct')),
+        amount BIGINT NOT NULL CHECK (amount > 0),
+        date DATE NOT NULL,
+        due_date DATE,
+        memo TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_wallet_transfers_date ON wallet_transfers (date DESC);
+      CREATE INDEX IF NOT EXISTS idx_wallet_transfers_funding_due ON wallet_transfers (funding_source, due_date);
 
       CREATE TABLE IF NOT EXISTS quick_presets (
         id SERIAL PRIMARY KEY,
@@ -120,7 +161,7 @@ export async function initDb(): Promise<void> {
         cycle TEXT NOT NULL CHECK (cycle IN ('monthly', 'yearly')),
         billing_month INTEGER CHECK (billing_month IS NULL OR (billing_month >= 1 AND billing_month <= 12)),
         billing_day INTEGER CHECK (billing_day IS NULL OR (billing_day >= 1 AND billing_day <= 31)),
-        source TEXT NOT NULL CHECK (source IN ('cash', 'smbc', 'jcb', 'view')),
+        source TEXT NOT NULL CHECK (source IN ('cash', 'paypay', 'suica', 'smbc', 'jcb', 'view')),
         active BOOLEAN NOT NULL DEFAULT TRUE,
         start_year_month TEXT NOT NULL CHECK (start_year_month ~ '^\\d{4}-\\d{2}$'),
         memo TEXT,
@@ -130,6 +171,11 @@ export async function initDb(): Promise<void> {
       ALTER TABLE subscriptions
         ADD COLUMN IF NOT EXISTS billing_day INTEGER
         CHECK (billing_day IS NULL OR (billing_day >= 1 AND billing_day <= 31));
+      ALTER TABLE subscriptions
+        DROP CONSTRAINT IF EXISTS subscriptions_source_check;
+      ALTER TABLE subscriptions
+        ADD CONSTRAINT subscriptions_source_check
+        CHECK (source IN ('cash', 'paypay', 'suica', 'smbc', 'jcb', 'view'));
 
       CREATE TABLE IF NOT EXISTS subscription_runs (
         subscription_id INTEGER NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,

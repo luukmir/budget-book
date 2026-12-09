@@ -8,7 +8,7 @@ import dotenv from 'dotenv';
 import { initDb, pool } from './db.js';
 import {
   buildDashboardSummary,
-  computeCurrentCashPool,
+  computeCurrentWalletBalances,
   getAllAllocatedExpenses,
   getAssetOverview,
   getSettings,
@@ -33,9 +33,18 @@ import {
 import {
   CARD_SOURCES,
   EXPENSE_SOURCES,
+  FUNDING_SOURCE_LABELS,
+  isCardSource,
+  isWalletSource,
+  TRANSFER_FUNDING_SOURCES,
+  TRANSFER_TARGET_WALLETS,
+  WALLET_LABELS,
   type CardSource,
   type ExpenseSource,
   type IncomeCategory,
+  type TransferFundingSource,
+  type TransferTargetWallet,
+  type WalletSource,
 } from '../shared/types.js';
 
 dotenv.config();
@@ -52,6 +61,14 @@ function isValidExpenseSource(v: unknown): v is ExpenseSource {
 
 function isValidCardSource(v: unknown): v is CardSource {
   return typeof v === 'string' && CARD_SOURCES.includes(v as CardSource);
+}
+
+function isValidTargetWallet(v: unknown): v is TransferTargetWallet {
+  return typeof v === 'string' && TRANSFER_TARGET_WALLETS.includes(v as TransferTargetWallet);
+}
+
+function isValidFundingSource(v: unknown): v is TransferFundingSource {
+  return typeof v === 'string' && TRANSFER_FUNDING_SOURCES.includes(v as TransferFundingSource);
 }
 
 function isValidIncomeCategory(v: unknown): v is IncomeCategory {
@@ -104,7 +121,7 @@ app.get('/api/transactions', async (c) => {
       [start, end]
     ),
     pool.query(
-      `SELECT id, date, expected_balance, actual_balance, delta, note, created_at
+      `SELECT id, wallet, date, expected_balance, actual_balance, delta, note, created_at
        FROM balance_adjustments
        WHERE date >= $1 AND date <= $2
        ORDER BY date DESC, id DESC`,
@@ -113,17 +130,35 @@ app.get('/api/transactions', async (c) => {
   ]);
 
   const expenses = allocated.expenses.filter((e) => e.date >= start && e.date <= end);
+  const transfers = allocated.transfers.filter((t) => t.date >= start && t.date <= end);
   const settlements = allocated.settlements.filter(
     (s) => s.settlementDate >= start && s.settlementDate <= end
   );
   const incomes = incRes.rows.map(mapIncome);
   const adjustments = adjRes.rows.map(mapAdjustment);
 
-  const bySource: Record<ExpenseSource, number> = { cash: 0, smbc: 0, jcb: 0, view: 0 };
+  const bySource: Record<ExpenseSource, number> = {
+    cash: 0,
+    paypay: 0,
+    suica: 0,
+    smbc: 0,
+    jcb: 0,
+    view: 0,
+  };
   let totalExpense = 0;
   for (const e of expenses) {
     bySource[e.source] += e.amount;
     totalExpense += e.amount;
+  }
+
+  let transferMoveTotal = 0;
+  let transferDirectTotal = 0;
+  for (const t of transfers) {
+    if (t.fundingSource === 'direct') {
+      transferDirectTotal += t.amount;
+    } else {
+      transferMoveTotal += t.amount;
+    }
   }
 
   let salaryIncome = 0;
@@ -157,10 +192,13 @@ app.get('/api/transactions', async (c) => {
       extraIncome,
       totalIncome: salaryIncome + extraIncome,
       net: salaryIncome + extraIncome - totalExpense,
+      transferMoveTotal,
+      transferDirectTotal,
     },
     dailyTotals: Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
     expenses,
     incomes,
+    transfers,
     settlements,
     adjustments,
   });
@@ -184,7 +222,7 @@ app.post('/api/expenses', async (c) => {
   }
 
   let dueDate: string | null = null;
-  if (source !== 'cash') {
+  if (isCardSource(source)) {
     if (typeof body.dueDate === 'string' && DATE_RE.test(body.dueDate)) {
       dueDate = body.dueDate;
     } else {
@@ -230,7 +268,7 @@ app.patch('/api/expenses/:id', async (c) => {
   }
 
   let dueDate: string | null = null;
-  if (source !== 'cash') {
+  if (isCardSource(source)) {
     if (typeof body.dueDate === 'string' && DATE_RE.test(body.dueDate)) {
       dueDate = body.dueDate;
     } else {
@@ -474,18 +512,16 @@ app.post('/api/planned-salaries/:id/confirm', async (c) => {
 
     const incomeName =
       typeof body.name === 'string' && body.name.trim() ? body.name.trim() : ps.label;
+    const incomeMemo =
+      typeof body.memo === 'string' && body.memo.trim()
+        ? body.memo.trim()
+        : `${ps.yearMonth} 給料予定確定 (${ps.hourlyRate.toLocaleString()}円 × ${ps.hours}h)`;
 
     const incRes = await client.query(
       `INSERT INTO incomes (category, name, amount, date, planned_salary_id, memo)
        VALUES ('salary', $1, $2, $3, $4, $5)
        RETURNING id, category, name, amount, date, planned_salary_id, memo, created_at`,
-      [
-        incomeName,
-        actualAmount,
-        date,
-        ps.id,
-        `${ps.yearMonth} 予定給料確定 (${ps.hourlyRate.toLocaleString()}円 × ${ps.hours}h)`,
-      ]
+      [incomeName, actualAmount, date, ps.id, incomeMemo]
     );
 
     const income = mapIncome(incRes.rows[0]);
@@ -526,7 +562,7 @@ app.post('/api/planned-salaries/copy-prev', async (c) => {
   );
 
   if (prevRows.length === 0) {
-    return c.json({ error: `${prevYm} にコピー元の予定給料がありません` }, 404);
+    return c.json({ error: `${prevYm} にコピー元の給料予定がありません` }, 404);
   }
 
   const created = [];
@@ -613,9 +649,112 @@ app.delete('/api/settlements/:id', async (c) => {
   return c.json({ deleted: true });
 });
 
+// Wallet Transfers / Top-ups (PayPay・Suica 入金・チャージ)
+app.get('/api/transfers', async (c) => {
+  await runAutoSettlements();
+  const allocated = await getAllAllocatedExpenses();
+  return c.json({ transfers: allocated.transfers.slice(0, 100) });
+});
+
+app.post('/api/transfers', async (c) => {
+  const body = await c.req.json();
+  const targetWallet = body.targetWallet;
+  const fundingSource = body.fundingSource;
+  const amount = Math.round(Number(body.amount));
+  const date = typeof body.date === 'string' && DATE_RE.test(body.date) ? body.date : getTodayJST();
+  const memo = typeof body.memo === 'string' && body.memo.trim() ? body.memo.trim() : null;
+
+  if (!isValidTargetWallet(targetWallet)) {
+    return c.json({ error: '入金先は PayPay または Suica を選択してください' }, 400);
+  }
+  if (!isValidFundingSource(fundingSource)) {
+    return c.json({ error: '入金元が不正です' }, 400);
+  }
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: '金額は1円以上で入力してください' }, 400);
+  }
+
+  let dueDate: string | null = null;
+  if (isCardSource(fundingSource)) {
+    if (typeof body.dueDate === 'string' && DATE_RE.test(body.dueDate)) {
+      dueDate = body.dueDate;
+    } else {
+      dueDate = calculateCardDueDate(fundingSource, date);
+    }
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO wallet_transfers (target_wallet, funding_source, amount, date, due_date, memo)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING id`,
+    [targetWallet, fundingSource, amount, date, dueDate, memo]
+  );
+
+  await runAutoSettlements();
+  const allocated = await getAllAllocatedExpenses();
+  const transfer = allocated.transfers.find((t) => t.id === rows[0].id);
+
+  return c.json({ transfer }, 201);
+});
+
+app.patch('/api/transfers/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+
+  const body = await c.req.json();
+  const targetWallet = body.targetWallet;
+  const fundingSource = body.fundingSource;
+  const amount = Math.round(Number(body.amount));
+  const date = typeof body.date === 'string' && DATE_RE.test(body.date) ? body.date : getTodayJST();
+  const memo = typeof body.memo === 'string' && body.memo.trim() ? body.memo.trim() : null;
+
+  if (!isValidTargetWallet(targetWallet)) {
+    return c.json({ error: '入金先は PayPay または Suica を選択してください' }, 400);
+  }
+  if (!isValidFundingSource(fundingSource)) {
+    return c.json({ error: '入金元が不正です' }, 400);
+  }
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return c.json({ error: '金額は1円以上で入力してください' }, 400);
+  }
+
+  let dueDate: string | null = null;
+  if (isCardSource(fundingSource)) {
+    if (typeof body.dueDate === 'string' && DATE_RE.test(body.dueDate)) {
+      dueDate = body.dueDate;
+    } else {
+      dueDate = calculateCardDueDate(fundingSource, date);
+    }
+  }
+
+  const { rows } = await pool.query(
+    `UPDATE wallet_transfers
+     SET target_wallet = $1, funding_source = $2, amount = $3, date = $4, due_date = $5, memo = $6
+     WHERE id = $7
+     RETURNING id`,
+    [targetWallet, fundingSource, amount, date, dueDate, memo, id]
+  );
+  if (rows.length === 0) return c.json({ error: 'Not found' }, 404);
+
+  await runAutoSettlements();
+  const allocated = await getAllAllocatedExpenses();
+  const transfer = allocated.transfers.find((t) => t.id === id);
+
+  return c.json({ transfer });
+});
+
+app.delete('/api/transfers/:id', async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id <= 0) return c.json({ error: 'Invalid ID' }, 400);
+  const { rowCount } = await pool.query('DELETE FROM wallet_transfers WHERE id = $1', [id]);
+  if (!rowCount) return c.json({ error: 'Not found' }, 404);
+  return c.json({ deleted: true });
+});
+
 // Balance reconciliation (棚卸し・残高合わせ)
 app.post('/api/reconcile', async (c) => {
   const body = await c.req.json();
+  const wallet: WalletSource = isWalletSource(body.wallet) ? body.wallet : 'cash';
   const actualBalance = Math.round(Number(body.actualBalance));
   if (!Number.isFinite(actualBalance)) {
     return c.json({ error: '実際の残高を数値で入力してください' }, 400);
@@ -623,10 +762,18 @@ app.post('/api/reconcile', async (c) => {
   const date =
     typeof body.date === 'string' && DATE_RE.test(body.date) ? body.date : getTodayJST();
   const note =
-    typeof body.note === 'string' && body.note.trim() ? body.note.trim() : '残高合わせ（棚卸し）';
+    typeof body.note === 'string' && body.note.trim()
+      ? body.note.trim()
+      : `${WALLET_LABELS[wallet]} 残高合わせ`;
 
   await runAutoSettlements();
-  const expectedBalance = await computeCurrentCashPool();
+  const balances = await computeCurrentWalletBalances();
+  const expectedBalance =
+    wallet === 'cash'
+      ? balances.cashPool
+      : wallet === 'paypay'
+        ? balances.paypayBalance
+        : balances.suicaBalance;
   const delta = actualBalance - expectedBalance;
 
   if (delta === 0) {
@@ -634,10 +781,10 @@ app.post('/api/reconcile', async (c) => {
   }
 
   const { rows } = await pool.query(
-    `INSERT INTO balance_adjustments (date, expected_balance, actual_balance, delta, note)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, date, expected_balance, actual_balance, delta, note, created_at`,
-    [date, expectedBalance, actualBalance, delta, note]
+    `INSERT INTO balance_adjustments (wallet, date, expected_balance, actual_balance, delta, note)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING id, wallet, date, expected_balance, actual_balance, delta, note, created_at`,
+    [wallet, date, expectedBalance, actualBalance, delta, note]
   );
 
   return c.json({ adjustment: mapAdjustment(rows[0]), delta }, 201);
@@ -645,7 +792,7 @@ app.post('/api/reconcile', async (c) => {
 
 app.get('/api/adjustments', async (c) => {
   const { rows } = await pool.query(
-    `SELECT id, date, expected_balance, actual_balance, delta, note, created_at
+    `SELECT id, wallet, date, expected_balance, actual_balance, delta, note, created_at
      FROM balance_adjustments
      ORDER BY date DESC, id DESC
      LIMIT 50`
@@ -673,6 +820,14 @@ app.patch('/api/settings', async (c) => {
 
   const initialCashPool =
     body.initialCashPool !== undefined ? Math.round(Number(body.initialCashPool)) : current.initialCashPool;
+  const initialPaypayBalance =
+    body.initialPaypayBalance !== undefined
+      ? Math.round(Number(body.initialPaypayBalance))
+      : current.initialPaypayBalance;
+  const initialSuicaBalance =
+    body.initialSuicaBalance !== undefined
+      ? Math.round(Number(body.initialSuicaBalance))
+      : current.initialSuicaBalance;
   const safetyBuffer =
     body.safetyBuffer !== undefined ? Math.max(0, Math.round(Number(body.safetyBuffer))) : current.safetyBuffer;
   const autoSettleCards =
@@ -681,19 +836,33 @@ app.patch('/api/settings', async (c) => {
     ? body.defaultExpenseSource
     : current.defaultExpenseSource;
 
-  if (!Number.isFinite(initialCashPool) || !Number.isFinite(safetyBuffer)) {
+  if (
+    !Number.isFinite(initialCashPool) ||
+    !Number.isFinite(initialPaypayBalance) ||
+    !Number.isFinite(initialSuicaBalance) ||
+    !Number.isFinite(safetyBuffer)
+  ) {
     return c.json({ error: '金額設定が不正です' }, 400);
   }
 
   await pool.query(
     `UPDATE app_settings
      SET initial_cash_pool = $1,
-         safety_buffer = $2,
-         auto_settle_cards = $3,
-         default_expense_source = $4,
+         initial_paypay_balance = $2,
+         initial_suica_balance = $3,
+         safety_buffer = $4,
+         auto_settle_cards = $5,
+         default_expense_source = $6,
          updated_at = NOW()
      WHERE id = 1`,
-    [initialCashPool, safetyBuffer, autoSettleCards, defaultExpenseSource]
+    [
+      initialCashPool,
+      initialPaypayBalance,
+      initialSuicaBalance,
+      safetyBuffer,
+      autoSettleCards,
+      defaultExpenseSource,
+    ]
   );
 
   const settings = await getSettings();
@@ -834,14 +1003,14 @@ app.post('/api/subscriptions/bulk', async (c) => {
     }
 
     let billingDay: number | null = null;
-    if (source === 'cash') {
+    if (!isCardSource(source)) {
       const bd =
         item.billingDay !== undefined && item.billingDay !== null && item.billingDay !== ''
           ? Math.round(Number(item.billingDay))
           : 1;
       if (!Number.isInteger(bd) || bd < 1 || bd > 31) {
         return c.json(
-          { error: `${idx + 1}行目（${name}）: 現金払いの引き落とし日は1〜31日で指定してください` },
+          { error: `${idx + 1}行目（${name}）: 引き落とし日は1〜31日で指定してください` },
           400
         );
       }
@@ -932,7 +1101,7 @@ app.patch('/api/subscriptions/:id', async (c) => {
   }
 
   let billingDay: number | null = null;
-  if (source === 'cash') {
+  if (!isCardSource(source)) {
     const rawBd =
       body.billingDay !== undefined && body.billingDay !== null && body.billingDay !== ''
         ? Math.round(Number(body.billingDay))
@@ -940,7 +1109,7 @@ app.patch('/api/subscriptions/:id', async (c) => {
           ? Number(cur.billing_day)
           : 1;
     if (!Number.isInteger(rawBd) || rawBd < 1 || rawBd > 31) {
-      return c.json({ error: '現金払いの引き落とし日は1〜31日で指定してください' }, 400);
+      return c.json({ error: '引き落とし日は1〜31日で指定してください' }, 400);
     }
     billingDay = rawBd;
   }
@@ -983,7 +1152,7 @@ app.patch('/api/subscriptions/:id', async (c) => {
           ? `サブスク (${cycle === 'yearly' ? '年額' : '月額'}) / ${memo}`
           : `サブスク (${cycle === 'yearly' ? '年額' : '月額'})`;
 
-        if (source === 'cash') {
+        if (!isCardSource(source)) {
           const debitDate = getSubscriptionCashDebitDate(billingDay, currentYearMonth);
           if (debitDate > today) {
             // New cash debit date is still in the future: remove already-posted expense so it auto-deducts on debitDate
@@ -1064,8 +1233,8 @@ app.delete('/api/subscriptions/:id', async (c) => {
 app.get('/api/assets', async (c) => {
   await runAutoSubscriptions();
   await runAutoSettlements();
-  const cashPool = await computeCurrentCashPool();
-  const assets = await getAssetOverview(cashPool);
+  const balances = await computeCurrentWalletBalances();
+  const assets = await getAssetOverview(balances);
   return c.json(assets);
 });
 
@@ -1150,7 +1319,7 @@ app.get('/api/export', async (c) => {
     getAllAllocatedExpenses(),
     pool.query('SELECT id, category, name, amount, date, planned_salary_id, memo, created_at FROM incomes ORDER BY date DESC, id DESC'),
     pool.query('SELECT id, year_month, label, hourly_rate, hours, extra_allowance, status, confirmed_income_id, created_at FROM planned_salaries ORDER BY year_month DESC, id ASC'),
-    pool.query('SELECT id, date, expected_balance, actual_balance, delta, note, created_at FROM balance_adjustments ORDER BY date DESC, id DESC'),
+    pool.query('SELECT id, wallet, date, expected_balance, actual_balance, delta, note, created_at FROM balance_adjustments ORDER BY date DESC, id DESC'),
     listSubscriptions(),
     pool.query('SELECT * FROM daily_asset_snapshots ORDER BY date DESC'),
   ]);
@@ -1170,6 +1339,13 @@ app.get('/api/export', async (c) => {
     for (const i of incomes) {
       lines.push([esc('income'), esc(i.date), esc(i.name), i.amount, esc(i.category), esc(''), esc(i.memo ?? '')].join(','));
     }
+    for (const t of allocated.transfers) {
+      const label =
+        t.fundingSource === 'direct'
+          ? `${WALLET_LABELS[t.targetWallet]} 直接加算`
+          : `${FUNDING_SOURCE_LABELS[t.fundingSource]} → ${WALLET_LABELS[t.targetWallet]}`;
+      lines.push([esc('transfer'), esc(t.date), esc(label), t.amount, esc(`${t.fundingSource}->${t.targetWallet}`), esc(t.dueDate ?? ''), esc(t.memo ?? '')].join(','));
+    }
     c.header('Content-Type', 'text/csv; charset=utf-8');
     c.header('Content-Disposition', `attachment; filename="budget-book-${getTodayJST()}.csv"`);
     return c.body('\uFEFF' + lines.join('\n'));
@@ -1182,6 +1358,7 @@ app.get('/api/export', async (c) => {
     settings,
     expenses: allocated.expenses,
     incomes,
+    transfers: allocated.transfers,
     plannedSalaries,
     settlements: allocated.settlements,
     adjustments,

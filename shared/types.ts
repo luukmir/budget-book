@@ -1,5 +1,8 @@
-export type ExpenseSource = 'cash' | 'smbc' | 'jcb' | 'view';
+export type WalletSource = 'cash' | 'paypay' | 'suica';
 export type CardSource = 'smbc' | 'jcb' | 'view';
+export type ExpenseSource = WalletSource | CardSource;
+export type TransferTargetWallet = 'paypay' | 'suica';
+export type TransferFundingSource = 'cash' | CardSource | 'direct';
 export type IncomeCategory = 'salary' | 'extra';
 export type PlannedSalaryStatus = 'planned' | 'confirmed';
 export type SettlementMode = 'auto' | 'manual_full' | 'manual_partial';
@@ -67,16 +70,51 @@ export const CARD_DEFINITIONS: Record<CardSource, CardDefinition> = {
 
 export const SOURCE_LABELS: Record<ExpenseSource, string> = {
   cash: '現金',
+  paypay: 'PayPay',
+  suica: 'Suica',
   smbc: '三井住友カード',
   jcb: 'JCBカード',
   view: 'ビューカード',
 };
 
-export const EXPENSE_SOURCES: ExpenseSource[] = ['cash', 'smbc', 'jcb', 'view'];
+export const WALLET_LABELS: Record<WalletSource, string> = {
+  cash: '現金残高',
+  paypay: 'PayPay',
+  suica: 'Suica',
+};
+
+export const FUNDING_SOURCE_LABELS: Record<TransferFundingSource, string> = {
+  cash: '現金残高',
+  view: 'ビューカード',
+  smbc: '三井住友カード',
+  jcb: 'JCBカード',
+  direct: '直接加算（移動なし）',
+};
+
+export const WALLET_SOURCES: WalletSource[] = ['cash', 'paypay', 'suica'];
+export const EXPENSE_SOURCES: ExpenseSource[] = ['cash', 'paypay', 'suica', 'smbc', 'jcb', 'view'];
 export const CARD_SOURCES: CardSource[] = ['smbc', 'jcb', 'view'];
+export const TRANSFER_TARGET_WALLETS: TransferTargetWallet[] = ['paypay', 'suica'];
+export const TRANSFER_FUNDING_SOURCES: TransferFundingSource[] = [
+  'cash',
+  'view',
+  'smbc',
+  'jcb',
+  'direct',
+];
+
+export function isCardSource(source: string): source is CardSource {
+  return source === 'smbc' || source === 'jcb' || source === 'view';
+}
+
+export function isWalletSource(source: string): source is WalletSource {
+  return source === 'cash' || source === 'paypay' || source === 'suica';
+}
 
 export interface AppSettings {
   initialCashPool: number;
+  initialPaypayBalance: number;
+  initialSuicaBalance: number;
   safetyBuffer: number;
   autoSettleCards: boolean;
   defaultExpenseSource: ExpenseSource;
@@ -132,8 +170,23 @@ export interface CardSettlement {
   createdAt: string;
 }
 
+export interface WalletTransfer {
+  id: number;
+  targetWallet: TransferTargetWallet;
+  fundingSource: TransferFundingSource;
+  amount: number;
+  date: string; // YYYY-MM-DD
+  dueDate: string | null; // YYYY-MM-DD when fundingSource is a card
+  memo: string | null;
+  createdAt: string;
+  // Computed via FIFO settlement allocation (for card-funded charges)
+  settledAmount: number;
+  isSettled: boolean;
+}
+
 export interface BalanceAdjustment {
   id: number;
+  wallet: WalletSource;
   date: string;
   expectedBalance: number;
   actualBalance: number;
@@ -167,6 +220,7 @@ export interface CashDebitScheduleItem {
   subscriptionId: number;
   name: string;
   amount: number;
+  source: WalletSource;
   debitDate: string; // YYYY-MM-DD
   billingDay: number;
   cycle: SubscriptionCycle;
@@ -216,14 +270,17 @@ export interface AssetOverview {
   hasData: boolean;
   latestDate: string | null;
   sourceGeneratedAt: string | null;
-  cashPool: number; // リアルタイム現金プール
+  cashPool: number; // リアルタイム現金残高（手元＋口座）
+  paypayBalance: number; // リアルタイムPayPay残高
+  suicaBalance: number; // リアルタイムSuica残高
+  liquidTotal: number; // 現金＋PayPay＋Suica 合計
   brokerageCash: number; // 証券口座内買付余力
   mutualFund: number; // 投資信託評価額
   jpStock: number; // 国内株評価額
   usStock: number; // 米国株評価額
   investmentTotal: number; // 投資評価額合計 (mutualFund + jpStock + usStock)
   nisaTotal: number; // 証券口座合計 (investmentTotal + brokerageCash)
-  totalAssets: number; // 総資産 (cashPool + investmentTotal + brokerageCash)
+  totalAssets: number; // 総資産 (liquidTotal + investmentTotal + brokerageCash)
   dayPnl: number | null;
   dayPnlPct: number | null;
   unrealizedPnl: number | null;
@@ -236,14 +293,17 @@ export interface DashboardSummary {
   today: string; // YYYY-MM-DD (JST)
   currentYearMonth: string; // YYYY-MM
   settings: AppSettings;
-  cashPool: number; // 現在の現金プール（実際の残高に一致）
+  cashPool: number; // 現在の現金残高（手元＋口座）
+  paypayBalance: number; // 現在のPayPay残高
+  suicaBalance: number; // 現在のSuica残高
+  totalLiquidBalance: number; // 現金残高＋PayPay＋Suica 合計
   totalCardHold: number; // カード拘束金合計（各カードの次回支払い分のみ）
-  totalCashDebitHold: number; // 今月の現金引き落とし予定（未実行の定額サブスク）合計
+  totalCashDebitHold: number; // 今月の現金・電子マネー引き落とし予定（未実行の定額サブスク）合計
   totalDebitHold: number; // 引き落とし拘束金合計 = totalCardHold + totalCashDebitHold
   plannedSalaryThisMonth: number; // 今月の未確定予定給料合計
   plannedSalaryAll: number; // 全未確定予定給料合計
-  immediateBuyingPower: number; // 手元買付余力 = cashPool - totalDebitHold
-  buyingPower: number; // 買付余力（今月見込込み） = cashPool + plannedSalaryThisMonth - totalDebitHold - safetyBuffer
+  immediateBuyingPower: number; // 手元買付余力 = totalLiquidBalance - totalDebitHold
+  buyingPower: number; // 買付余力（今月見込込み） = totalLiquidBalance + plannedSalaryThisMonth - totalDebitHold - safetyBuffer
   buyingPowerRaw: number; // 安全枠控除前の買付余力
   remainingDaysInMonth: number; // 今日含む月末までの日数
   dailyAllowance: number; // 1日あたり使える目安
@@ -258,6 +318,7 @@ export interface DashboardSummary {
   activeSubscriptionCount: number;
   subscriptionMonthlyEquivalent: number;
   unconfirmedOverdueSalaries: PlannedSalary[];
+  unconfirmedPlannedSalaries: PlannedSalary[];
   cardSummaries: CardHoldSummary[];
   upcomingCashDebits: CashDebitScheduleItem[];
   assets: AssetOverview;

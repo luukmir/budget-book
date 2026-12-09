@@ -12,6 +12,10 @@ import type {
   QuickPreset,
   Subscription,
   SubscriptionCycle,
+  TransferFundingSource,
+  TransferTargetWallet,
+  WalletSource,
+  WalletTransfer,
 } from '../../shared/types';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -40,10 +44,13 @@ export interface TransactionsResponse {
     extraIncome: number;
     totalIncome: number;
     net: number;
+    transferMoveTotal: number;
+    transferDirectTotal: number;
   };
   dailyTotals: Array<{ date: string; expense: number; income: number }>;
   expenses: Expense[];
   incomes: Income[];
+  transfers: WalletTransfer[];
   settlements: CardSettlement[];
   adjustments: BalanceAdjustment[];
 }
@@ -138,7 +145,7 @@ export const api = {
 
   confirmPlannedSalary: (
     id: number,
-    payload: { actualAmount?: number; date?: string; name?: string }
+    payload: { actualAmount?: number; date?: string; name?: string; memo?: string | null }
   ) =>
     request<{ income: Income; confirmed: boolean }>(`/api/planned-salaries/${id}/confirm`, {
       method: 'POST',
@@ -167,7 +174,46 @@ export const api = {
   deleteSettlement: (id: number) =>
     request<{ deleted: boolean }>(`/api/settlements/${id}`, { method: 'DELETE' }),
 
-  reconcileBalance: (payload: { actualBalance: number; date?: string; note?: string }) =>
+  getTransfers: () => request<{ transfers: WalletTransfer[] }>('/api/transfers'),
+
+  createTransfer: (payload: {
+    targetWallet: TransferTargetWallet;
+    fundingSource: TransferFundingSource;
+    amount: number;
+    date?: string;
+    dueDate?: string | null;
+    memo?: string | null;
+  }) =>
+    request<{ transfer: WalletTransfer }>('/api/transfers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateTransfer: (
+    id: number,
+    payload: {
+      targetWallet: TransferTargetWallet;
+      fundingSource: TransferFundingSource;
+      amount: number;
+      date?: string;
+      dueDate?: string | null;
+      memo?: string | null;
+    }
+  ) =>
+    request<{ transfer: WalletTransfer }>(`/api/transfers/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTransfer: (id: number) =>
+    request<{ deleted: boolean }>(`/api/transfers/${id}`, { method: 'DELETE' }),
+
+  reconcileBalance: (payload: {
+    wallet?: WalletSource;
+    actualBalance: number;
+    date?: string;
+    note?: string;
+  }) =>
     request<{ adjustment: BalanceAdjustment | null; delta: number; message?: string }>(
       '/api/reconcile',
       { method: 'POST', body: JSON.stringify(payload) }

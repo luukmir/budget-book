@@ -10,7 +10,7 @@ interface AssetSummarySectionProps {
 type RangeKey = '1M' | '3M' | '1Y' | 'ALL';
 
 interface SegmentItem {
-  key: 'cashPool' | 'mutualFund' | 'jpStock' | 'usStock' | 'brokerageCash';
+  key: 'cashPool' | 'paypayBalance' | 'suicaBalance' | 'mutualFund' | 'jpStock' | 'usStock' | 'brokerageCash';
   label: string;
   amount: number;
   color: string;
@@ -26,11 +26,11 @@ const HOLDING_TYPE_META: Record<
     badgeClass: 'bg-blue-50 text-blue-700 border-blue-200/80',
   },
   jp_stock: {
-    label: '国内株',
+    label: '国内株式',
     badgeClass: 'bg-amber-50 text-amber-700 border-amber-200/80',
   },
   us_stock: {
-    label: '米国株',
+    label: '米国株式',
     badgeClass: 'bg-violet-50 text-violet-700 border-violet-200/80',
   },
 };
@@ -89,10 +89,24 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
     () => [
       {
         key: 'cashPool',
-        label: '現金プール',
+        label: '現金残高',
         amount: assets.cashPool,
         color: '#10b981',
         dotClass: 'bg-emerald-500',
+      },
+      {
+        key: 'paypayBalance',
+        label: 'PayPay',
+        amount: assets.paypayBalance,
+        color: '#f43f5e',
+        dotClass: 'bg-rose-500',
+      },
+      {
+        key: 'suicaBalance',
+        label: 'Suica',
+        amount: assets.suicaBalance,
+        color: '#84cc16',
+        dotClass: 'bg-lime-500',
       },
       {
         key: 'mutualFund',
@@ -103,14 +117,14 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
       },
       {
         key: 'jpStock',
-        label: '国内株',
+        label: '国内株式',
         amount: assets.jpStock,
         color: '#f59e0b',
         dotClass: 'bg-amber-500',
       },
       {
         key: 'usStock',
-        label: '米国株',
+        label: '米国株式',
         amount: assets.usStock,
         color: '#8b5cf6',
         dotClass: 'bg-violet-500',
@@ -293,7 +307,7 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
         {/* Total Assets Hero */}
         <div className="flex items-end justify-between gap-2 flex-wrap">
           <div>
-            <div className="text-[11px] text-neutral-500">総資産（現金プール＋証券口座）</div>
+            <div className="text-[11px] text-neutral-500">総資産（現金・電子マネー＋証券口座）</div>
             <div className="text-2xl font-bold tracking-tight tabular-nums text-neutral-950 mt-0.5">
               {formatYen(assets.totalAssets)}
             </div>
@@ -301,7 +315,7 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
 
           {assets.hasData && assets.dayPnl !== null && (
             <div className="text-right">
-              <div className="text-[10px] text-neutral-400">投資 前日比</div>
+              <div className="text-[10px] text-neutral-400">証券口座 前日比</div>
               <div
                 className={`inline-flex items-center gap-0.5 text-xs font-bold tabular-nums ${
                   assets.dayPnl >= 0 ? 'text-emerald-600' : 'text-red-600'
@@ -321,46 +335,49 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
           )}
         </div>
 
-        {/* Sub Summary: Cash Pool vs NISA Total */}
-        <div className="grid grid-cols-2 gap-2.5">
-          <div className="rounded-xl bg-[#f6f7f9] p-3">
-            <div className="flex items-center justify-between text-[11px] text-neutral-500">
-              <span>現金プール</span>
-              <span className="tabular-nums font-medium">
-                {positiveTotal > 0
-                  ? `${((Math.max(0, assets.cashPool) / positiveTotal) * 100).toFixed(1)}%`
-                  : '0.0%'}
-              </span>
+        {/* Sub Summary: Liquid vs Investment + Unrealized PnL Strip */}
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-2">
+            <div className="rounded-xl bg-[#f6f7f9] px-3 py-2.5">
+              <div className="flex items-center justify-between text-[11px] text-neutral-500">
+                <span>現金・電子マネー</span>
+                <span className="tabular-nums font-medium">
+                  {positiveTotal > 0
+                    ? `${((Math.max(0, assets.liquidTotal) / positiveTotal) * 100).toFixed(1)}%`
+                    : '0.0%'}
+                </span>
+              </div>
+              <div className="text-base font-bold tabular-nums text-emerald-700 mt-0.5">
+                {formatYen(assets.liquidTotal)}
+              </div>
             </div>
-            <div className="text-base font-bold tabular-nums text-emerald-700 mt-0.5">
-              {formatYen(assets.cashPool)}
+
+            <div className="rounded-xl bg-[#f6f7f9] px-3 py-2.5">
+              <div className="flex items-center justify-between text-[11px] text-neutral-500">
+                <span>投資資産</span>
+                <span className="tabular-nums font-medium">{investmentRatio.toFixed(1)}%</span>
+              </div>
+              <div className="text-base font-bold tabular-nums text-blue-700 mt-0.5">
+                {formatYen(assets.investmentTotal)}
+              </div>
             </div>
-            <div className="text-[10px] text-neutral-400 mt-0.5">リアルタイム残高</div>
           </div>
 
-          <div className="rounded-xl bg-[#f6f7f9] p-3">
-            <div className="flex items-center justify-between text-[11px] text-neutral-500">
-              <span>投資資産</span>
-              <span className="tabular-nums font-medium">{investmentRatio.toFixed(1)}%</span>
-            </div>
-            <div className="text-base font-bold tabular-nums text-blue-700 mt-0.5">
-              {formatYen(assets.investmentTotal)}
-            </div>
-            {assets.hasData && assets.unrealizedPnl !== null ? (
-              <div
-                className={`text-[10px] font-medium tabular-nums mt-0.5 ${
+          {assets.hasData && assets.unrealizedPnl !== null && (
+            <div className="rounded-xl bg-[#f6f7f9] px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-neutral-500 shrink-0">評価損益</span>
+              <span
+                className={`text-xs font-bold tabular-nums whitespace-nowrap ${
                   assets.unrealizedPnl >= 0 ? 'text-emerald-600' : 'text-red-600'
                 }`}
               >
-                評価損益 {formatYen(assets.unrealizedPnl, true)}
+                {formatYen(assets.unrealizedPnl, true)}
                 {assets.unrealizedPnlPct !== null
                   ? ` (${formatPct(assets.unrealizedPnlPct, true)})`
                   : ''}
-              </div>
-            ) : (
-              <div className="text-[10px] text-neutral-400 mt-0.5">証券余力除く評価額</div>
-            )}
-          </div>
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Donut Chart + 5-Category Allocation */}
@@ -526,7 +543,7 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
                         </div>
                         {h.unrealizedPnlJpy !== null && (
                           <div
-                            className={`text-[10px] ${
+                            className={`text-[10px] whitespace-nowrap ${
                               h.unrealizedPnlJpy >= 0 ? 'text-emerald-600/90' : 'text-red-600/90'
                             }`}
                           >
@@ -587,7 +604,7 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
             }`}
           >
             <span className="w-2 h-2 rounded-full bg-emerald-500" />
-            現金プール
+            現金・電子マネー
           </button>
           <button
             type="button"
@@ -615,7 +632,7 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
                   総資産 {formatYen(selectedPoint.totalAssets)}
                 </span>
                 <span className="text-emerald-700">
-                  現金 {formatYen(selectedPoint.cashPool)}
+                  現金等 {formatYen(selectedPoint.cashPool)}
                 </span>
                 <span className="text-blue-700">
                   投資 {formatYen(selectedPoint.investmentTotal)}

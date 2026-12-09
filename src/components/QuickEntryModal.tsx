@@ -2,8 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Calendar, ChevronDown, ChevronUp, CreditCard, Link2, Trash2, Wallet, X } from 'lucide-react';
 import {
   CARD_DEFINITIONS,
+  CARD_SOURCES,
   EXPENSE_SOURCES,
+  isCardSource,
   SOURCE_LABELS,
+  WALLET_SOURCES,
   type Expense,
   type ExpenseSource,
   type Income,
@@ -28,6 +31,7 @@ interface QuickEntryModalProps {
   defaultExpenseSource: ExpenseSource;
   presets: QuickPreset[];
   recentNames: { expense: string[]; income: string[] };
+  unconfirmedPlannedSalaries: PlannedSalary[];
   initialTab?: 'expense' | 'income';
   editTarget?: EntryEditTarget;
 }
@@ -36,6 +40,14 @@ const SOURCE_STYLE: Record<ExpenseSource, { active: string; dot: string }> = {
   cash: {
     active: 'bg-neutral-900 text-white border-neutral-900 font-semibold',
     dot: 'bg-neutral-400',
+  },
+  paypay: {
+    active: 'bg-rose-50 text-rose-800 border-rose-500 font-semibold',
+    dot: 'bg-rose-500',
+  },
+  suica: {
+    active: 'bg-lime-50 text-lime-800 border-lime-500 font-semibold',
+    dot: 'bg-lime-600',
   },
   smbc: {
     active: 'bg-emerald-50 text-emerald-800 border-emerald-500 font-semibold',
@@ -59,6 +71,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   defaultExpenseSource,
   presets,
   recentNames,
+  unconfirmedPlannedSalaries,
   initialTab = 'expense',
   editTarget = null,
 }) => {
@@ -73,7 +86,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [unconfirmedPlanned, setUnconfirmedPlanned] = useState<PlannedSalary[]>([]);
   const [linkedPlannedId, setLinkedPlannedId] = useState<number | null>(null);
 
   useEffect(() => {
@@ -111,27 +123,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
   }, [open, editTarget, initialTab, defaultExpenseSource, today]);
 
-  useEffect(() => {
-    if (!open || editTarget || tab !== 'income' || incomeCategory !== 'salary') {
-      setUnconfirmedPlanned([]);
-      setLinkedPlannedId(null);
-      return;
-    }
+  const unconfirmedPlanned = useMemo(() => {
+    if (editTarget || tab !== 'income' || incomeCategory !== 'salary') return [];
     const ym = (date || today).slice(0, 7);
-    let active = true;
-    api
-      .getPlannedSalaries(ym)
-      .then((res) => {
-        if (!active) return;
-        setUnconfirmedPlanned(res.plannedSalaries.filter((ps) => ps.status === 'planned'));
-      })
-      .catch(() => {
-        if (active) setUnconfirmedPlanned([]);
-      });
-    return () => {
-      active = false;
-    };
-  }, [open, editTarget, tab, incomeCategory, date, today]);
+    return unconfirmedPlannedSalaries.filter((ps) => ps.yearMonth === ym);
+  }, [editTarget, tab, incomeCategory, date, today, unconfirmedPlannedSalaries]);
+
+  useEffect(() => {
+    if (linkedPlannedId !== null && !unconfirmedPlanned.some((ps) => ps.id === linkedPlannedId)) {
+      setLinkedPlannedId(null);
+    }
+  }, [unconfirmedPlanned, linkedPlannedId]);
 
   const parsedAmount = useMemo(() => {
     const cleaned = amountStr.replace(/[^\d]/g, '');
@@ -139,7 +141,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   }, [amountStr]);
 
   const autoDueDate = useMemo(() => {
-    if (source === 'cash') return null;
+    if (!isCardSource(source)) return null;
     return calculateCardDueDate(source, date || today);
   }, [source, date, today]);
 
@@ -187,7 +189,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           amount: parsedAmount,
           source,
           date: date || today,
-          dueDate: source === 'cash' ? null : effectiveDueDate,
+          dueDate: isCardSource(source) ? effectiveDueDate : null,
           memo: memo.trim() || null,
         };
         if (editTarget?.kind === 'expense') {
@@ -350,55 +352,65 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
           {/* Source / Income Category */}
           {tab === 'expense' ? (
-            <div>
-              <label className="block text-xs text-neutral-500 mb-1.5">財源（現金 / クレカ）</label>
+            <div className="space-y-2">
+              <label className="block text-xs text-neutral-500">
+                財源（現金・電子マネー / クレカ）
+              </label>
               <div className="grid grid-cols-2 gap-2">
-                {EXPENSE_SOURCES.map((src) => {
-                  const active = source === src;
-                  const style = SOURCE_STYLE[src];
-                  return (
-                    <button
-                      key={src}
-                      type="button"
-                      onClick={() => {
-                        setSource(src);
-                        setCustomDueDate('');
-                      }}
-                      className={`flex items-center justify-between px-3 py-2.5 rounded-xl border text-sm transition ${
-                        active
-                          ? style.active
-                          : 'bg-white border-neutral-200 text-neutral-700 hover:border-neutral-300'
-                      }`}
-                    >
-                      <span className="flex items-center gap-1.5 whitespace-nowrap min-w-0">
-                        <span className={`w-2 h-2 rounded-full shrink-0 ${style.dot}`} />
-                        <span className="truncate">
-                          {src === 'smbc' ? '三井住友' : SOURCE_LABELS[src]}
+                {WALLET_SOURCES.flatMap((walletSrc, idx) => [walletSrc, CARD_SOURCES[idx]]).map(
+                  (src) => {
+                    const active = source === src;
+                    const style = SOURCE_STYLE[src];
+                    const isCard = isCardSource(src);
+                    return (
+                      <button
+                        key={src}
+                        type="button"
+                        onClick={() => {
+                          setSource(src);
+                          setCustomDueDate('');
+                        }}
+                        className={`flex items-center justify-between gap-1 px-2.5 py-2.5 rounded-xl border text-xs whitespace-nowrap transition ${
+                          active
+                            ? style.active
+                            : 'bg-white border-neutral-200 text-neutral-700 hover:border-neutral-300'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${style.dot}`} />
+                          <span className="whitespace-nowrap">{SOURCE_LABELS[src]}</span>
                         </span>
-                      </span>
-                      {src === 'cash' ? (
-                        <Wallet className="w-4 h-4 opacity-60 shrink-0" />
-                      ) : (
-                        <span className="text-[10px] opacity-75 whitespace-nowrap shrink-0">
-                          {CARD_DEFINITIONS[src].paymentDay}日引落
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+                        {isCard ? (
+                          <span className="text-[10px] opacity-70 whitespace-nowrap shrink-0 tabular-nums">
+                            {CARD_DEFINITIONS[src].paymentDay}日
+                          </span>
+                        ) : (
+                          <Wallet className="w-3.5 h-3.5 opacity-50 shrink-0" />
+                        )}
+                      </button>
+                    );
+                  }
+                )}
               </div>
-              {source !== 'cash' && effectiveDueDate && (
-                <div className="mt-2 flex items-center gap-1.5 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
-                  <CreditCard className="w-3.5 h-3.5 shrink-0 text-amber-600" />
-                  <span>
-                    買付余力から即時控除 → <strong>{formatDateShort(effectiveDueDate)}</strong> に自動精算
-                  </span>
+              {isCardSource(source) ? (
+                effectiveDueDate && (
+                  <div className="flex items-center gap-1.5 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                    <CreditCard className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                    <span>
+                      買付余力から即時控除 → <strong>{formatDateShort(effectiveDueDate)}</strong> に自動精算
+                    </span>
+                  </div>
+                )
+              ) : (
+                <div className="flex items-center gap-1.5 text-[11px] text-neutral-600 bg-[#f6f7f9] border border-neutral-200/70 rounded-xl px-3 py-1.5">
+                  <Wallet className="w-3.5 h-3.5 shrink-0 text-neutral-500" />
+                  <span>{SOURCE_LABELS[source]}残高から即時減算されます</span>
                 </div>
               )}
             </div>
           ) : (
             <div>
-              <label className="block text-xs text-neutral-500 mb-1.5">収入枠（統一の現金プールへ加算）</label>
+              <label className="block text-xs text-neutral-500 mb-1.5">収入枠（統一の現金残高へ加算）</label>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -428,10 +440,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 <div className="mt-2.5 p-3 rounded-xl bg-emerald-50/80 border border-emerald-200 space-y-2">
                   <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-800">
                     <Link2 className="w-3.5 h-3.5" />
-                    <span>予定給料と紐付けて確定（二重計上を防止）</span>
+                    <span>給料予定と紐付けて確定（二重計上を防止）</span>
                   </div>
                   <p className="text-[10px] text-emerald-900/70">
-                    23日以前でも、対応する予定給料を選ぶと見込枠から確定へ切り替わり重複しません。
+                    23日以前でも、対応する給料予定を選ぶと見込枠から確定へ切り替わり重複しません。
                   </p>
                   <div className="flex flex-wrap gap-1.5">
                     <button
@@ -540,7 +552,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       className="block w-full min-w-0 max-w-full rounded-lg bg-white border border-neutral-200 px-3 py-2 text-xs text-neutral-900"
                     />
                   </div>
-                  {tab === 'expense' && source !== 'cash' && (
+                  {tab === 'expense' && isCardSource(source) && (
                     <div className="min-w-0">
                       <label className="block text-[11px] text-neutral-500 mb-1">引き落とし日（変更可）</label>
                       <input
@@ -590,7 +602,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   ? '変更を保存'
                   : tab === 'expense'
                     ? `支出を記録${parsedAmount ? `（余力 -${formatYen(parsedAmount)}）` : ''}`
-                    : `収入を記録${parsedAmount ? `（現金プール +${formatYen(parsedAmount)}）` : ''}`}
+                    : `収入を記録${parsedAmount ? `（現金残高 +${formatYen(parsedAmount)}）` : ''}`}
             </button>
           </div>
         </form>

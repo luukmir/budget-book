@@ -3,6 +3,7 @@ import { pool } from './db.js';
 import {
   CARD_DEFINITIONS,
   CARD_SOURCES,
+  isCardSource,
   type AnnualIncomeSummary,
   type AppSettings,
   type AssetHistoryPoint,
@@ -21,6 +22,10 @@ import {
   type PlannedSalary,
   type Subscription,
   type SubscriptionCycle,
+  type TransferFundingSource,
+  type TransferTargetWallet,
+  type WalletSource,
+  type WalletTransfer,
 } from '../shared/types.js';
 import {
   getMonthRange,
@@ -80,12 +85,31 @@ interface RawSettlementRow {
 
 interface RawAdjustmentRow {
   id: number;
+  wallet: WalletSource;
   date: string;
   expected_balance: number;
   actual_balance: number;
   delta: number;
   note: string | null;
   created_at: Date;
+}
+
+export interface RawWalletTransferRow {
+  id: number;
+  target_wallet: TransferTargetWallet;
+  funding_source: TransferFundingSource;
+  amount: number;
+  date: string;
+  due_date: string | null;
+  memo: string | null;
+  created_at: Date;
+}
+
+export interface WalletBalances {
+  cashPool: number;
+  paypayBalance: number;
+  suicaBalance: number;
+  totalLiquidBalance: number;
 }
 
 interface RawSubscriptionRow {
@@ -185,7 +209,7 @@ export async function upsertDailyAssetSnapshot(
   const cashPool =
     input.cashPool !== undefined && Number.isFinite(input.cashPool)
       ? Math.round(input.cashPool)
-      : await computeCurrentCashPool();
+      : (await computeCurrentWalletBalances()).totalLiquidBalance;
 
   const brokerageCash = Math.max(0, Math.round(input.brokerageCash));
   const mutualFund = Math.max(0, Math.round(input.mutualFund));
@@ -264,7 +288,7 @@ export async function upsertDailyAssetSnapshot(
   };
 }
 
-export async function getAssetOverview(currentCashPool: number): Promise<AssetOverview> {
+export async function getAssetOverview(balances: WalletBalances): Promise<AssetOverview> {
   const [historyRes, latestRes] = await Promise.all([
     pool.query<RawAssetSnapshotRow>(
       `SELECT date, cash_pool, brokerage_cash, mutual_fund, jp_stock, us_stock,
@@ -301,14 +325,17 @@ export async function getAssetOverview(currentCashPool: number): Promise<AssetOv
       hasData: false,
       latestDate: null,
       sourceGeneratedAt: null,
-      cashPool: currentCashPool,
+      cashPool: balances.cashPool,
+      paypayBalance: balances.paypayBalance,
+      suicaBalance: balances.suicaBalance,
+      liquidTotal: balances.totalLiquidBalance,
       brokerageCash: 0,
       mutualFund: 0,
       jpStock: 0,
       usStock: 0,
       investmentTotal: 0,
       nisaTotal: 0,
-      totalAssets: currentCashPool,
+      totalAssets: balances.totalLiquidBalance,
       dayPnl: null,
       dayPnlPct: null,
       unrealizedPnl: null,
@@ -324,7 +351,7 @@ export async function getAssetOverview(currentCashPool: number): Promise<AssetOv
   const usStock = Number(latest.us_stock);
   const investmentTotal = mutualFund + jpStock + usStock;
   const nisaTotal = investmentTotal + brokerageCash;
-  const totalAssets = currentCashPool + nisaTotal;
+  const totalAssets = balances.totalLiquidBalance + nisaTotal;
 
   return {
     hasData: true,
@@ -332,7 +359,10 @@ export async function getAssetOverview(currentCashPool: number): Promise<AssetOv
     sourceGeneratedAt: latest.source_generated_at
       ? latest.source_generated_at.toISOString()
       : latest.updated_at.toISOString(),
-    cashPool: currentCashPool,
+    cashPool: balances.cashPool,
+    paypayBalance: balances.paypayBalance,
+    suicaBalance: balances.suicaBalance,
+    liquidTotal: balances.totalLiquidBalance,
     brokerageCash,
     mutualFund,
     jpStock,
@@ -392,7 +422,7 @@ export function getSubscriptionPostingDateIfDue(
     return null;
   }
 
-  if (sub.source === 'cash') {
+  if (!isCardSource(sub.source)) {
     const debitDate = getSubscriptionCashDebitDate(sub.billingDay, targetYearMonth);
     if (debitDate > todayStr) {
       return null;
@@ -434,10 +464,9 @@ export async function listSubscriptions(todayStr: string = getTodayJST()): Promi
       currentYearMonth,
       postedThisMonth
     );
-    const nextDueDate =
-      row.source === 'cash'
-        ? getSubscriptionCashDebitDate(billingDay, nextBillingYm)
-        : getSubscriptionCardDueDate(row.source, nextBillingYm);
+    const nextDueDate = !isCardSource(row.source)
+      ? getSubscriptionCashDebitDate(billingDay, nextBillingYm)
+      : getSubscriptionCardDueDate(row.source, nextBillingYm);
 
     return {
       id: row.id,
@@ -486,8 +515,9 @@ export async function runAutoSubscriptions(todayStr: string = getTodayJST()): Pr
     for (const sub of subs) {
       // Cash subscriptions can have late-month debit dates (e.g. 27th/31st), so also catch up prevYearMonth
       // if the app wasn't opened between that debit date and the start of the new month.
-      const targetMonths =
-        sub.source === 'cash' ? [prevYearMonth, currentYearMonth] : [currentYearMonth];
+      const targetMonths = !isCardSource(sub.source)
+        ? [prevYearMonth, currentYearMonth]
+        : [currentYearMonth];
 
       for (const targetYm of targetMonths) {
         const posting = getSubscriptionPostingDateIfDue(
@@ -591,6 +621,7 @@ export function mapSettlement(row: RawSettlementRow): CardSettlement {
 export function mapAdjustment(row: RawAdjustmentRow): BalanceAdjustment {
   return {
     id: row.id,
+    wallet: row.wallet ?? 'cash',
     date: row.date,
     expectedBalance: Number(row.expected_balance),
     actualBalance: Number(row.actual_balance),
@@ -604,14 +635,23 @@ export async function getSettings(client?: PoolClient): Promise<AppSettings> {
   const db = client ?? pool;
   const { rows } = await db.query<{
     initial_cash_pool: number;
+    initial_paypay_balance: number;
+    initial_suica_balance: number;
     safety_buffer: number;
     auto_settle_cards: boolean;
     default_expense_source: ExpenseSource;
-  }>('SELECT initial_cash_pool, safety_buffer, auto_settle_cards, default_expense_source FROM app_settings WHERE id = 1');
+  }>(
+    `SELECT initial_cash_pool, initial_paypay_balance, initial_suica_balance,
+            safety_buffer, auto_settle_cards, default_expense_source
+     FROM app_settings
+     WHERE id = 1`
+  );
 
   const row = rows[0];
   return {
     initialCashPool: Number(row?.initial_cash_pool ?? 0),
+    initialPaypayBalance: Number(row?.initial_paypay_balance ?? 0),
+    initialSuicaBalance: Number(row?.initial_suica_balance ?? 0),
     safetyBuffer: Number(row?.safety_buffer ?? 0),
     autoSettleCards: Boolean(row?.auto_settle_cards ?? true),
     defaultExpenseSource: row?.default_expense_source ?? 'smbc',
@@ -637,11 +677,19 @@ export async function runAutoSettlements(todayStr: string = getTodayJST()): Prom
     }
 
     for (const card of CARD_SOURCES) {
-      // Total card expenses whose due_date has arrived (<= todayStr) grouped by due_date
+      // Total card obligations (regular expenses + card-funded wallet transfers like View->Suica)
+      // whose due_date has arrived (<= todayStr), grouped by due_date
       const { rows: dueBuckets } = await client.query<{ due_date: string; total: number }>(
         `SELECT due_date, SUM(amount)::bigint AS total
-         FROM expenses
-         WHERE source = $1 AND due_date IS NOT NULL AND due_date <= $2
+         FROM (
+           SELECT due_date, amount
+           FROM expenses
+           WHERE source = $1 AND due_date IS NOT NULL AND due_date <= $2
+           UNION ALL
+           SELECT due_date, amount
+           FROM wallet_transfers
+           WHERE funding_source = $1 AND due_date IS NOT NULL AND due_date <= $2
+         ) combined
          GROUP BY due_date
          ORDER BY due_date ASC`,
         [card, todayStr]
@@ -694,14 +742,18 @@ export async function runAutoSettlements(todayStr: string = getTodayJST()): Prom
 }
 
 /**
- * Allocate settled amounts FIFO across each card's expenses sorted by (due_date ASC, date ASC, id ASC).
- * Returns enriched Expense objects with settledAmount & isSettled, plus per-card remaining breakdown.
+ * Allocate settled amounts FIFO across each card's obligations (both regular expenses
+ * and card-funded wallet transfers such as View->Suica) sorted by (due_date ASC, date ASC, kind, id ASC).
+ * Returns enriched Expense & WalletTransfer objects with settledAmount & isSettled,
+ * plus per-card remaining breakdown.
  */
 export function allocateCardSettlements(
   rawExpenses: RawExpenseRow[],
-  settlementTotalsByCard: Record<CardSource, number>
+  settlementTotalsByCard: Record<CardSource, number>,
+  rawTransfers: RawWalletTransferRow[] = []
 ): {
   expenses: Expense[];
+  transfers: WalletTransfer[];
   unsettledByCard: Record<CardSource, Map<string, number>>;
   totalUnsettledByCard: Record<CardSource, number>;
 } {
@@ -711,16 +763,54 @@ export function allocateCardSettlements(
     view: settlementTotalsByCard.view ?? 0,
   };
 
+  type FifoItem =
+    | { kind: 'expense'; id: number; amount: number; card: CardSource; date: string; dueDate: string }
+    | { kind: 'transfer'; id: number; amount: number; card: CardSource; date: string; dueDate: string };
+
+  const expenseSettledMap = new Map<number, number>();
+  const transferSettledMap = new Map<number, number>();
+  const cardFifoItems: FifoItem[] = [];
+
+  for (const row of rawExpenses) {
+    const amt = Number(row.amount);
+    if (!isCardSource(row.source)) {
+      expenseSettledMap.set(row.id, amt);
+    } else {
+      cardFifoItems.push({
+        kind: 'expense',
+        id: row.id,
+        amount: amt,
+        card: row.source,
+        date: row.date,
+        dueDate: row.due_date ?? row.date,
+      });
+    }
+  }
+
+  for (const row of rawTransfers) {
+    const amt = Number(row.amount);
+    if (!isCardSource(row.funding_source)) {
+      transferSettledMap.set(row.id, amt);
+    } else {
+      cardFifoItems.push({
+        kind: 'transfer',
+        id: row.id,
+        amount: amt,
+        card: row.funding_source,
+        date: row.date,
+        dueDate: row.due_date ?? row.date,
+      });
+    }
+  }
+
   // Sort FIFO for deterministic allocation
-  const sortedForFifo = [...rawExpenses].sort((a, b) => {
-    const dueA = a.due_date ?? a.date;
-    const dueB = b.due_date ?? b.date;
-    if (dueA !== dueB) return dueA.localeCompare(dueB);
+  cardFifoItems.sort((a, b) => {
+    if (a.dueDate !== b.dueDate) return a.dueDate.localeCompare(b.dueDate);
     if (a.date !== b.date) return a.date.localeCompare(b.date);
+    if (a.kind !== b.kind) return a.kind === 'expense' ? -1 : 1;
     return a.id - b.id;
   });
 
-  const settledMap = new Map<number, number>();
   const unsettledByCard: Record<CardSource, Map<string, number>> = {
     smbc: new Map(),
     jcb: new Map(),
@@ -732,29 +822,28 @@ export function allocateCardSettlements(
     view: 0,
   };
 
-  for (const row of sortedForFifo) {
-    const amt = Number(row.amount);
-    if (row.source === 'cash') {
-      settledMap.set(row.id, amt);
-      continue;
+  for (const item of cardFifoItems) {
+    const alloc = Math.min(item.amount, remainingSettled[item.card]);
+    remainingSettled[item.card] -= alloc;
+    if (item.kind === 'expense') {
+      expenseSettledMap.set(item.id, alloc);
+    } else {
+      transferSettledMap.set(item.id, alloc);
     }
 
-    const card = row.source;
-    const alloc = Math.min(amt, remainingSettled[card]);
-    remainingSettled[card] -= alloc;
-    settledMap.set(row.id, alloc);
-
-    const unsettled = amt - alloc;
+    const unsettled = item.amount - alloc;
     if (unsettled > 0) {
-      totalUnsettledByCard[card] += unsettled;
-      const dueKey = row.due_date ?? row.date;
-      unsettledByCard[card].set(dueKey, (unsettledByCard[card].get(dueKey) ?? 0) + unsettled);
+      totalUnsettledByCard[item.card] += unsettled;
+      unsettledByCard[item.card].set(
+        item.dueDate,
+        (unsettledByCard[item.card].get(item.dueDate) ?? 0) + unsettled
+      );
     }
   }
 
   const expenses: Expense[] = rawExpenses.map((row) => {
     const amt = Number(row.amount);
-    const settledAmount = settledMap.get(row.id) ?? 0;
+    const settledAmount = expenseSettledMap.get(row.id) ?? 0;
     return {
       id: row.id,
       name: row.name,
@@ -769,20 +858,43 @@ export function allocateCardSettlements(
     };
   });
 
-  return { expenses, unsettledByCard, totalUnsettledByCard };
+  const transfers: WalletTransfer[] = rawTransfers.map((row) => {
+    const amt = Number(row.amount);
+    const settledAmount = transferSettledMap.get(row.id) ?? 0;
+    return {
+      id: row.id,
+      targetWallet: row.target_wallet,
+      fundingSource: row.funding_source,
+      amount: amt,
+      date: row.date,
+      dueDate: row.due_date,
+      memo: row.memo,
+      createdAt: row.created_at.toISOString(),
+      settledAmount,
+      isSettled: settledAmount >= amt,
+    };
+  });
+
+  return { expenses, transfers, unsettledByCard, totalUnsettledByCard };
 }
 
 export async function getAllAllocatedExpenses(): Promise<{
   expenses: Expense[];
+  transfers: WalletTransfer[];
   settlements: CardSettlement[];
   unsettledByCard: Record<CardSource, Map<string, number>>;
   totalUnsettledByCard: Record<CardSource, number>;
   settlementTotalsByCard: Record<CardSource, number>;
 }> {
-  const [expRes, setRes] = await Promise.all([
+  const [expRes, trRes, setRes] = await Promise.all([
     pool.query<RawExpenseRow>(
       `SELECT id, name, amount, source, date, due_date, memo, created_at
        FROM expenses
+       ORDER BY date DESC, id DESC`
+    ),
+    pool.query<RawWalletTransferRow>(
+      `SELECT id, target_wallet, funding_source, amount, date, due_date, memo, created_at
+       FROM wallet_transfers
        ORDER BY date DESC, id DESC`
     ),
     pool.query<RawSettlementRow>(
@@ -798,13 +910,15 @@ export async function getAllAllocatedExpenses(): Promise<{
     settlementTotalsByCard[s.cardSource] += s.amount;
   }
 
-  const { expenses, unsettledByCard, totalUnsettledByCard } = allocateCardSettlements(
+  const { expenses, transfers, unsettledByCard, totalUnsettledByCard } = allocateCardSettlements(
     expRes.rows,
-    settlementTotalsByCard
+    settlementTotalsByCard,
+    trRes.rows
   );
 
   return {
     expenses,
+    transfers,
     settlements,
     unsettledByCard,
     totalUnsettledByCard,
@@ -812,33 +926,80 @@ export async function getAllAllocatedExpenses(): Promise<{
   };
 }
 
-export async function computeCurrentCashPool(): Promise<number> {
-  const [settings, incRes, adjRes, cashExpRes, setRes] = await Promise.all([
+export async function computeCurrentWalletBalances(): Promise<WalletBalances> {
+  const [settings, incRes, adjRes, expRes, setRes, trTargetRes, trCashFundRes] = await Promise.all([
     getSettings(),
     pool.query<{ total: number }>('SELECT COALESCE(SUM(amount), 0)::bigint AS total FROM incomes'),
-    pool.query<{ total: number }>(
-      'SELECT COALESCE(SUM(delta), 0)::bigint AS total FROM balance_adjustments'
+    pool.query<{ wallet: WalletSource; total: number }>(
+      'SELECT wallet, COALESCE(SUM(delta), 0)::bigint AS total FROM balance_adjustments GROUP BY wallet'
     ),
-    pool.query<{ total: number }>(
-      `SELECT COALESCE(SUM(amount), 0)::bigint AS total FROM expenses WHERE source = 'cash'`
+    pool.query<{ source: WalletSource; total: number }>(
+      `SELECT source, COALESCE(SUM(amount), 0)::bigint AS total
+       FROM expenses
+       WHERE source IN ('cash', 'paypay', 'suica')
+       GROUP BY source`
     ),
     pool.query<{ total: number }>(
       'SELECT COALESCE(SUM(amount), 0)::bigint AS total FROM card_settlements'
     ),
+    pool.query<{ target_wallet: TransferTargetWallet; total: number }>(
+      'SELECT target_wallet, COALESCE(SUM(amount), 0)::bigint AS total FROM wallet_transfers GROUP BY target_wallet'
+    ),
+    pool.query<{ total: number }>(
+      `SELECT COALESCE(SUM(amount), 0)::bigint AS total FROM wallet_transfers WHERE funding_source = 'cash'`
+    ),
   ]);
 
-  const incomesTotal = Number(incRes.rows[0]?.total ?? 0);
-  const adjustmentsTotal = Number(adjRes.rows[0]?.total ?? 0);
-  const cashExpensesTotal = Number(cashExpRes.rows[0]?.total ?? 0);
-  const cardSettlementsTotal = Number(setRes.rows[0]?.total ?? 0);
+  const adjByWallet: Record<WalletSource, number> = { cash: 0, paypay: 0, suica: 0 };
+  for (const r of adjRes.rows) {
+    adjByWallet[r.wallet] = Number(r.total);
+  }
 
-  return (
+  const expByWallet: Record<WalletSource, number> = { cash: 0, paypay: 0, suica: 0 };
+  for (const r of expRes.rows) {
+    expByWallet[r.source] = Number(r.total);
+  }
+
+  const transferInByWallet: Record<TransferTargetWallet, number> = { paypay: 0, suica: 0 };
+  for (const r of trTargetRes.rows) {
+    transferInByWallet[r.target_wallet] = Number(r.total);
+  }
+
+  const incomesTotal = Number(incRes.rows[0]?.total ?? 0);
+  const cardSettlementsTotal = Number(setRes.rows[0]?.total ?? 0);
+  const cashFundedTransfersTotal = Number(trCashFundRes.rows[0]?.total ?? 0);
+
+  const cashPool =
     settings.initialCashPool +
     incomesTotal +
-    adjustmentsTotal -
-    cashExpensesTotal -
-    cardSettlementsTotal
-  );
+    adjByWallet.cash -
+    expByWallet.cash -
+    cardSettlementsTotal -
+    cashFundedTransfersTotal;
+
+  const paypayBalance =
+    settings.initialPaypayBalance +
+    transferInByWallet.paypay +
+    adjByWallet.paypay -
+    expByWallet.paypay;
+
+  const suicaBalance =
+    settings.initialSuicaBalance +
+    transferInByWallet.suica +
+    adjByWallet.suica -
+    expByWallet.suica;
+
+  return {
+    cashPool,
+    paypayBalance,
+    suicaBalance,
+    totalLiquidBalance: cashPool + paypayBalance + suicaBalance,
+  };
+}
+
+export async function computeCurrentCashPool(): Promise<number> {
+  const balances = await computeCurrentWalletBalances();
+  return balances.cashPool;
 }
 
 export interface DebitShortfall {
@@ -996,7 +1157,7 @@ export function computeUpcomingCashDebits(
   const items: CashDebitScheduleItem[] = [];
 
   for (const sub of subscriptions) {
-    if (!sub.active || sub.source !== 'cash') continue;
+    if (!sub.active || isCardSource(sub.source)) continue;
     if (sub.startYearMonth > currentYearMonth) continue;
     if (sub.cycle === 'yearly' && Number(sub.billingMonth) !== currentMonth) continue;
     if (postedThisMonthIds.has(sub.id)) continue;
@@ -1009,6 +1170,7 @@ export function computeUpcomingCashDebits(
       subscriptionId: sub.id,
       name: sub.name,
       amount: Number(sub.amount),
+      source: sub.source,
       debitDate,
       billingDay,
       cycle: sub.cycle,
@@ -1056,8 +1218,8 @@ export async function buildDashboardSummary(options?: {
        LEFT JOIN incomes i ON i.id = ps.confirmed_income_id
        ORDER BY ps.year_month DESC, ps.id ASC`
     ),
-    pool.query<{ total: number }>(
-      'SELECT COALESCE(SUM(delta), 0)::bigint AS total FROM balance_adjustments'
+    pool.query<{ wallet: WalletSource; total: number }>(
+      'SELECT wallet, COALESCE(SUM(delta), 0)::bigint AS total FROM balance_adjustments GROUP BY wallet'
     ),
     pool.query<RawSubscriptionRow>(
       `SELECT id, name, amount, cycle, billing_month, billing_day, source, active, start_year_month, memo, created_at
@@ -1080,9 +1242,12 @@ export async function buildDashboardSummary(options?: {
 
   const incomes = incomesRes.rows.map(mapIncome);
   const plannedSalaries = plannedRes.rows.map(mapPlannedSalary);
-  const adjustmentsTotal = Number(adjRes.rows[0]?.total ?? 0);
+  const adjByWallet: Record<WalletSource, number> = { cash: 0, paypay: 0, suica: 0 };
+  for (const r of adjRes.rows) {
+    adjByWallet[r.wallet] = Number(r.total);
+  }
 
-  // Cash pool calculation
+  // Wallet balances calculation (cashPool, paypayBalance, suicaBalance)
   let totalIncomesAll = 0;
   let thisMonthIncomeTotal = 0;
   for (const inc of incomes) {
@@ -1093,12 +1258,18 @@ export async function buildDashboardSummary(options?: {
   }
 
   let cashExpensesAll = 0;
+  let paypayExpensesAll = 0;
+  let suicaExpensesAll = 0;
   let thisMonthExpenseTotal = 0;
   let todayExpenseTotal = 0;
   let thisWeekExpenseTotal = 0;
   for (const exp of allocated.expenses) {
     if (exp.source === 'cash') {
       cashExpensesAll += exp.amount;
+    } else if (exp.source === 'paypay') {
+      paypayExpensesAll += exp.amount;
+    } else if (exp.source === 'suica') {
+      suicaExpensesAll += exp.amount;
     }
     if (exp.date >= monthRange.start && exp.date <= monthRange.end) {
       thisMonthExpenseTotal += exp.amount;
@@ -1111,6 +1282,15 @@ export async function buildDashboardSummary(options?: {
     }
   }
 
+  let paypayTransfersAll = 0;
+  let suicaTransfersAll = 0;
+  let cashFundedTransfersAll = 0;
+  for (const tr of allocated.transfers) {
+    if (tr.targetWallet === 'paypay') paypayTransfersAll += tr.amount;
+    else if (tr.targetWallet === 'suica') suicaTransfersAll += tr.amount;
+    if (tr.fundingSource === 'cash') cashFundedTransfersAll += tr.amount;
+  }
+
   const totalCardSettlements =
     allocated.settlementTotalsByCard.smbc +
     allocated.settlementTotalsByCard.jcb +
@@ -1119,9 +1299,24 @@ export async function buildDashboardSummary(options?: {
   const cashPool =
     settings.initialCashPool +
     totalIncomesAll +
-    adjustmentsTotal -
+    adjByWallet.cash -
     cashExpensesAll -
-    totalCardSettlements;
+    totalCardSettlements -
+    cashFundedTransfersAll;
+
+  const paypayBalance =
+    settings.initialPaypayBalance +
+    paypayTransfersAll +
+    adjByWallet.paypay -
+    paypayExpensesAll;
+
+  const suicaBalance =
+    settings.initialSuicaBalance +
+    suicaTransfersAll +
+    adjByWallet.suica -
+    suicaExpensesAll;
+
+  const totalLiquidBalance = cashPool + paypayBalance + suicaBalance;
 
   const { cardSummaries, totalCardHold, nextPaymentDebits } = summarizeCardHolds(
     allocated.unsettledByCard,
@@ -1159,18 +1354,21 @@ export async function buildDashboardSummary(options?: {
     }
   }
 
-  const immediateBuyingPower = cashPool - totalDebitHold;
-  const buyingPowerRaw = cashPool + plannedSalaryThisMonth - totalDebitHold;
+  const immediateBuyingPower = totalLiquidBalance - totalDebitHold;
+  const buyingPowerRaw = totalLiquidBalance + plannedSalaryThisMonth - totalDebitHold;
   const buyingPower = buyingPowerRaw - settings.safetyBuffer;
 
   const remainingDaysInMonth = Math.max(1, monthRange.days - todayDay + 1);
   const dailyAllowance = Math.floor(buyingPower / remainingDaysInMonth);
   const weeklyAllowance = Math.floor(dailyAllowance * Math.min(7, remainingDaysInMonth));
 
-  // Chronological check assuming planned salaries are deposited on the 23rd of their yearMonth
+  // Chronological check assuming planned salaries are deposited on the 23rd of their yearMonth.
+  // Card debits & cash-source subscriptions are drawn from cashPool (bank account).
   const allNextDebits = [
     ...nextPaymentDebits,
-    ...upcomingCashDebits.map((d) => ({ dueDate: d.debitDate, amount: d.amount })),
+    ...upcomingCashDebits
+      .filter((d) => d.source === 'cash')
+      .map((d) => ({ dueDate: d.debitDate, amount: d.amount })),
   ];
   const debitShortfall = checkCardDebitShortfall(cashPool, allNextDebits, plannedSalaries);
   const nextTotalDebitWarning = debitShortfall !== null;
@@ -1183,7 +1381,7 @@ export async function buildDashboardSummary(options?: {
   } else if (debitShortfall) {
     status = 'danger';
     const [, sm, sd] = debitShortfall.dueDate.split('-').map(Number);
-    statusMessage = `${sm}/${sd} の引き落としで ¥${debitShortfall.shortfall.toLocaleString('ja-JP')} 不足する見込みです（毎月23日給料加算考慮）`;
+    statusMessage = `${sm}/${sd} の引き落としで現金残高が ¥${debitShortfall.shortfall.toLocaleString('ja-JP')} 不足する見込みです（毎月23日給料加算考慮）`;
   } else if (dailyAllowance < 1500) {
     status = 'caution';
     statusMessage = '1日あたりの使える目安が少なくなっています';
@@ -1249,13 +1447,22 @@ export async function buildDashboardSummary(options?: {
   }
 
   const unconfirmedOverdueSalaries = getOverdueUnconfirmedSalaries(plannedSalaries, today);
-  const assets = await getAssetOverview(cashPool);
+  const unconfirmedPlannedSalaries = plannedSalaries.filter((ps) => ps.status === 'planned');
+  const assets = await getAssetOverview({
+    cashPool,
+    paypayBalance,
+    suicaBalance,
+    totalLiquidBalance,
+  });
 
   return {
     today,
     currentYearMonth,
     settings,
     cashPool,
+    paypayBalance,
+    suicaBalance,
+    totalLiquidBalance,
     totalCardHold,
     totalCashDebitHold,
     totalDebitHold,
@@ -1277,6 +1484,7 @@ export async function buildDashboardSummary(options?: {
     activeSubscriptionCount,
     subscriptionMonthlyEquivalent,
     unconfirmedOverdueSalaries,
+    unconfirmedPlannedSalaries,
     cardSummaries,
     upcomingCashDebits,
     assets,
