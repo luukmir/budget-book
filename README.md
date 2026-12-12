@@ -1,19 +1,21 @@
-# budget-book（買付余力マネージャー）
+# Budget Book (`budget-book`) — 買付余力モデル 家計・資産管理アプリ
 
-クレジットカードの引き落としタイムラグによる支払い不足を防ぐための、証券口座の「買付余力」モデルを採用した個人向け収支・資産管理 Web アプリです。
+クレジットカードの引き落としタイムラグによる支払い不足を防ぐため、証券口座の「買付余力」モデルを採用した個人向け収支・資産管理 Web アプリです。
+
+---
 
 ## 主な特徴
 
 - **拘束金モデル（買付余力）**
-  - **現金**支出：現金プールと買付余力から即時減算
-  - **クレカ**支出（三井住友・JCB・ビューカード）：登録した瞬間に「カード拘束金」に積まれて買付余力から即減算。実際の引き落とし日（土日祝・銀行休業日は翌平日へ自動調整）に現金プールと拘束金が同額精算（手動の全額・金額指定精算にも対応）
+  - **現金・キャッシュレス（PayPay / Suica）支出**：対応ウォレットと買付余力から即時反映（ウォレット間チャージ・移動のキャッシュフロー記録にも対応）
+  - **クレジットカード支出（三井住友・JCB・ビューカード）**：登録した瞬間に「カード拘束金」へ積まれて買付余力から即減算。実際の引き落とし日（土日祝・銀行休業日は翌平日へ自動調整）に現金プールと拘束金が同額精算（手動の全額・金額指定精算にも対応）
   - **現金引き落としサブスク**：指定日に自動計上され、当月の未実行分も引き落とし拘束金として事前計上
 - **対応カードと引き落とし日ルール**
-  - 三井住友：毎月26日引き落とし（月末締め／土日祝は翌平日）
-  - JCB：毎月10日引き落とし（15日締め／土日祝は翌平日）
-  - ビューカード：毎月4日引き落とし（5日締め／土日祝は翌平日）
-- **資産管理・日次推移ログ（NISA 日次レポート連携）**
-  - リアルタイムの **現金プール** と、`nisa-daily-report` から毎朝自動同期される **投資信託・国内株・米国株・証券余力** の 5 区分を合算し、総資産額・構成比ドーナツ円グラフ・投資の前日比／評価損益を余力タブに表示
+  - 三井住友：毎月 26 日引き落とし（月末締め／土日祝は翌平日）
+  - JCB：毎月 10 日引き落とし（15 日締め／土日祝は翌平日）
+  - ビューカード：毎月 4 日引き落とし（5 日締め／土日祝は翌平日）
+- **資産管理・日次推移ログ（外部レポート API 連携）**
+  - リアルタイムの **現金プール** と、外部の日次ポートフォリオ集計スクリプト（非公開）から API 同期される **投資信託・国内株・米国株・証券余力** の 5 区分を合算し、総資産額・構成比ドーナツ円グラフ・投資の前日比／評価損益を余力タブに表示
   - **保有銘柄ごとの評価額・損益** を折りたたみ表示で確認可能
   - 1 日 1 回のスナップショットを PostgreSQL（`daily_asset_snapshots`）へ保存し、期間切替（`1M` / `3M` / `1Y` / `全期間`）および系列トグル（総資産・現金プール・投資資産）付きの折れ線グラフで推移を確認可能
 - **統一現金プール & 年間収入サマリー**
@@ -25,19 +27,60 @@
   - 前月からワンタップでラベル・時給をコピー可能／着金時はワンタップで「給料枠」へ入金確定
 - **サブスク一括登録・自動計上**
   - 月ごと（金額指定）・年ごと（年額＋請求月指定）を複数行まとめて一括登録、現金（指定日引き落とし）・3 カードを個別設定可能
-- **日別 / 週別（日曜始まり）/ 月別（1日〜月末）管理**
-- **飽きずに続ける運用機能**
+- **日別 / 週別（日曜始まり）/ 月別（1 日〜月末）管理**
+- **継続利用を助ける運用機能**
   - 残高合わせ（棚卸し）、クイック入力プリセット、最近の履歴サジェスト、JSON/CSV エクスポート
+
+---
+
+## システム構成
+
+```mermaid
+flowchart LR
+    UI["Frontend SPA<br/>(React 19 + TypeScript + Tailwind v4)"] <-->|"REST API (/api/*)"| API["Backend Server<br/>(Hono + Node.js)"]
+    API <-->|"SQL (pg)"| PG["PostgreSQL 16<br/>(収支・拘束金・日次資産スナップショット)"]
+    SYNC["外部日次ポートフォリオ集計<br/>(Cron / Batch)"] -->|"POST /api/assets/snapshot"| API
+    SHARED["shared/<br/>祝日・翌営業日計算 + 型定義<br/>(Vitest で単体テスト)"] -.-> UI
+    SHARED -.-> API
+```
+
+---
 
 ## 技術スタック
 
-- Frontend: React 19 + TypeScript + Vite + Tailwind CSS v4
-- Backend: Hono + Node.js (`@hono/node-server`) + PostgreSQL (`pg`)
-- Test: Vitest (`npm test`)
+| レイヤー | 採用技術 |
+| :--- | :--- |
+| **Frontend** | React 19, TypeScript, Vite, Tailwind CSS v4, Lucide React |
+| **Backend** | Hono, Node.js (`@hono/node-server`), PostgreSQL (`pg`) |
+| **Test** | Vitest (`npm test`) |
+
+---
+
+## ディレクトリ構成
+
+```text
+budget-book/
+├── server/
+│   ├── index.ts                # Hono HTTP サーバ・REST API エンドポイント
+│   ├── accounting.ts           # 買付余力・カード拘束金・自動精算ロジック
+│   └── db.ts                   # PostgreSQL 接続プール・スキーマ初期化
+├── shared/
+│   ├── types.ts                # フロント／バックエンド共有型定義
+│   ├── holidays.ts             # 日本の祝日・銀行休業日・翌平日計算
+│   └── holidays.test.ts        # 祝日・引き落とし日計算の Vitest テスト
+├── src/
+│   ├── App.tsx                 # ルートコンポーネント・タブ状態管理
+│   ├── components/             # Dashboard / History / Salary / Subscriptions / Settings / AssetSummary 等
+│   └── lib/                    # API クライアント・通貨フォーマットユーティリティ
+├── public/                     # PWA マニフェスト・アイコン
+└── .env.example                # 環境変数テンプレート
+```
+
+---
 
 ## セットアップ & 起動方法
 
-1. PostgreSQL 16 を用意し、`.env.example` を参考に `.env` を作成します（このサーバ環境では PostgreSQL の `docker-compose.yml` は別リポジトリの `~/configs/budget-book/` で管理しています）。
+1. PostgreSQL 16 を用意し、`.env.example` を参考に `.env` を作成します。
    ```bash
    cp .env.example .env
    # .env の DATABASE_URL を環境に合わせて編集
@@ -45,27 +88,24 @@
 2. 依存関係インストール・ビルド・起動：
    ```bash
    npm install
+   npm test       # 祝日・営業日ロジック等のユニットテスト
    npm run build
    npm start
    ```
 
-デフォルトでは `http://0.0.0.0:3003` で待ち受けます（ログイン認証を持たないため、インターネットへ直接公開せず、ローカル LAN または Tailscale 経由での利用を前提としています）。
+開発時は `npm run dev` で Vite（フロント）と Hono（API サーバ）を同時起動できます。
+
+デフォルトでは `http://0.0.0.0:3003` で待ち受けます（ログイン認証を持たない個人向けアプリのため、インターネットへ直接公開せず、ローカル LAN または Tailscale 経由での利用を前提としています）。
+
+---
 
 ## 資産スナップショット連携 API
 
-- `GET /api/assets`: 現在の資産サマリー（リアルタイム現金プール＋最新 NISA 評価額）と全日次ログを返却
-- `POST /api/assets/snapshot`: `nisa-daily-report` のレポート JSON（または正規化 JSON）を受け取り、その時点の最新現金プールと合算して 1 日 1 行で `daily_asset_snapshots` へ UPSERT
+- `GET /api/assets`：現在の資産サマリー（リアルタイム現金プール＋最新投資評価額）と全日次ログを返却
+- `POST /api/assets/snapshot`：外部バッチから投資評価額 JSON を受け取り、その時点の最新現金プールと合算して 1 日 1 行で `daily_asset_snapshots` へ UPSERT
 
-## systemd (user) での常駐・更新
+---
 
-ユニット定義は `~/configs/systemd/user/budget-book.service` で管理し、`~/.local/bin/nvm-node`（NVM 管理の Node.js をバージョン非依存で起動するラッパー）経由で稼働させています。
+## ライセンス
 
-```bash
-# 初回有効化
-systemctl --user enable --now budget-book.service
-
-# コード更新後の反映
-npm run build
-systemctl --user restart budget-book.service
-systemctl --user status budget-book.service
-```
+[MIT License](LICENSE)
