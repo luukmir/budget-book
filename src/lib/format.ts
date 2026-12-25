@@ -1,4 +1,6 @@
-import { getDayOfWeek, parseDateParts } from '../../shared/holidays';
+import { getDayOfWeek, parseDateParts, shiftYearMonth } from '../../shared/holidays';
+
+export { shiftYearMonth };
 
 const WEEKDAYS_JA = ['日', '月', '火', '水', '木', '金', '土'];
 
@@ -26,10 +28,7 @@ export function formatYearMonth(ym: string): string {
   return `${y}年${m}月`;
 }
 
-export function shiftYearMonth(ym: string, deltaMonths: number): string {
-  const [y, m] = ym.split('-').map(Number);
-  const total = y * 12 + (m - 1) + deltaMonths;
-  const ny = Math.floor(total / 12);
-  const nm = (total % 12) + 1;
-  return `${String(ny).padStart(4, '0')}-${String(nm).padStart(2, '0')}`;
+export function formatMonthOnly(ym: string): string {
+  const [, m] = ym.split('-').map(Number);
+  return `${m}月`;
 }

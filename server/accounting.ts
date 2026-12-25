@@ -19,6 +19,8 @@ import {
   type Expense,
   type ExpenseSource,
   type Income,
+  type MonthlyScheduleBucket,
+  type NextPaydayCashCheck,
   type PlannedSalary,
   type Subscription,
   type SubscriptionCycle,
@@ -28,6 +30,7 @@ import {
   type WalletTransfer,
 } from '../shared/types.js';
 import {
+  diffDaysInclusive,
   getMonthRange,
   getNextCardPaymentDate,
   getSubscriptionCardDueDate,
@@ -35,6 +38,7 @@ import {
   getSundayWeekRange,
   getTodayJST,
   parseDateParts,
+  shiftYearMonth,
 } from '../shared/holidays.js';
 
 interface RawExpenseRow {
@@ -1085,8 +1089,8 @@ export function getOverdueUnconfirmedSalaries(
 }
 
 /**
- * Build per-card hold summaries and compute totalCardHold using ONLY each card's
- * next payment amount (dueDate <= nextPaymentDate), excluding later-month payments.
+ * Build per-card hold summaries and compute totalCardHold using ALL unsettled card balances
+ * so credit card spending immediately reduces buying power regardless of closing/due dates.
  */
 export function summarizeCardHolds(
   unsettledByCard: Record<CardSource, Map<string, number>>,
@@ -1095,6 +1099,7 @@ export function summarizeCardHolds(
 ): {
   cardSummaries: CardHoldSummary[];
   totalCardHold: number;
+  allCardDebits: Array<{ dueDate: string; amount: number }>;
   nextPaymentDebits: Array<{ dueDate: string; amount: number }>;
 } {
   const cardSummaries: CardHoldSummary[] = CARD_SOURCES.map((card) => {
@@ -1124,62 +1129,289 @@ export function summarizeCardHolds(
     };
   });
 
-  const totalCardHold = cardSummaries.reduce((sum, cs) => sum + cs.nextPaymentAmount, 0);
+  const totalCardHold = cardSummaries.reduce((sum, cs) => sum + cs.unsettledTotal, 0);
+  const allCardDebits = cardSummaries.flatMap((cs) => cs.upcomingSchedule);
   const nextPaymentDebits = cardSummaries.flatMap((cs) =>
     cs.upcomingSchedule.filter((item) => item.dueDate <= cs.nextPaymentDate)
   );
 
-  return { cardSummaries, totalCardHold, nextPaymentDebits };
+  return { cardSummaries, totalCardHold, allCardDebits, nextPaymentDebits };
+}
+
+export interface SubscriptionScheduleInput {
+  id: number;
+  name: string;
+  amount: number;
+  cycle: SubscriptionCycle;
+  billingMonth: number | null;
+  billingDay: number | null;
+  source: ExpenseSource;
+  active: boolean;
+  startYearMonth: string;
 }
 
 /**
- * Compute upcoming (unposted) cash subscription debits scheduled later in the current month.
- * Once the debit date arrives, runAutoSubscriptions posts the expense to cashPool so it is
+ * Compute upcoming (unposted) cash/e-money subscription debits scheduled in targetYearMonths
+ * (defaults to the current month of todayStr).
+ * Once the debit date arrives, runAutoSubscriptions posts the expense to the wallet so it is
  * no longer in upcomingCashDebits, keeping buyingPower continuous.
  */
 export function computeUpcomingCashDebits(
-  subscriptions: Array<{
-    id: number;
-    name: string;
-    amount: number;
-    cycle: SubscriptionCycle;
-    billingMonth: number | null;
-    billingDay: number | null;
-    source: ExpenseSource;
-    active: boolean;
-    startYearMonth: string;
-  }>,
-  postedThisMonthIds: Set<number>,
-  todayStr: string
+  subscriptions: SubscriptionScheduleInput[],
+  postedRuns: ReadonlySet<string | number>,
+  todayStr: string,
+  targetYearMonths?: string[]
 ): CashDebitScheduleItem[] {
   const currentYearMonth = todayStr.slice(0, 7);
-  const currentMonth = Number(todayStr.slice(5, 7));
+  const months = targetYearMonths && targetYearMonths.length > 0 ? targetYearMonths : [currentYearMonth];
   const items: CashDebitScheduleItem[] = [];
 
-  for (const sub of subscriptions) {
-    if (!sub.active || isCardSource(sub.source)) continue;
-    if (sub.startYearMonth > currentYearMonth) continue;
-    if (sub.cycle === 'yearly' && Number(sub.billingMonth) !== currentMonth) continue;
-    if (postedThisMonthIds.has(sub.id)) continue;
+  for (const ym of months) {
+    const targetMonth = Number(ym.slice(5, 7));
 
-    const billingDay = sub.billingDay ?? 1;
-    const debitDate = getSubscriptionCashDebitDate(billingDay, currentYearMonth);
-    if (debitDate <= todayStr) continue;
+    for (const sub of subscriptions) {
+      if (!sub.active || isCardSource(sub.source)) continue;
+      if (sub.startYearMonth > ym) continue;
+      if (sub.cycle === 'yearly' && Number(sub.billingMonth) !== targetMonth) continue;
 
-    items.push({
-      subscriptionId: sub.id,
-      name: sub.name,
-      amount: Number(sub.amount),
-      source: sub.source,
-      debitDate,
-      billingDay,
-      cycle: sub.cycle,
-    });
+      const isPosted =
+        postedRuns.has(`${sub.id}:${ym}`) ||
+        (ym === currentYearMonth && postedRuns.has(sub.id));
+      if (isPosted) continue;
+
+      const billingDay = sub.billingDay ?? 1;
+      const debitDate = getSubscriptionCashDebitDate(billingDay, ym);
+      if (debitDate <= todayStr) continue;
+
+      items.push({
+        subscriptionId: sub.id,
+        name: sub.name,
+        amount: Number(sub.amount),
+        source: sub.source,
+        debitDate,
+        billingDay,
+        cycle: sub.cycle,
+      });
+    }
   }
 
   return items.sort(
     (a, b) => a.debitDate.localeCompare(b.debitDate) || a.subscriptionId - b.subscriptionId
   );
+}
+
+/**
+ * Compute the 2-month planned salary breakdown shown in the dashboard and included in buyingPower.
+ * Defaults to [currentYearMonth, nextYearMonth], and advances to [nextYearMonth, nextNextYearMonth]
+ * once currentYearMonth has no remaining unconfirmed planned salaries and at least one confirmed
+ * salary (or recorded salary income) in currentYearMonth.
+ */
+export function computePlannedSalaryBreakdown(
+  plannedSalaries: Array<{
+    yearMonth: string;
+    estimatedAmount: number;
+    status: 'planned' | 'confirmed';
+  }>,
+  currentYearMonth: string,
+  hasSalaryIncomeInCurrentMonth: boolean = false
+): {
+  breakdown: [MonthlyScheduleBucket, MonthlyScheduleBucket];
+  includedTotal: number;
+  thisMonthTotal: number;
+  allPlannedTotal: number;
+  advanced: boolean;
+} {
+  const nextYearMonth = shiftYearMonth(currentYearMonth, 1);
+  const nextNextYearMonth = shiftYearMonth(currentYearMonth, 2);
+
+  let hasPlannedInCurrent = false;
+  let hasConfirmedInCurrent = false;
+  let thisMonthTotal = 0;
+  let allPlannedTotal = 0;
+
+  for (const ps of plannedSalaries) {
+    if (ps.status === 'planned') {
+      allPlannedTotal += ps.estimatedAmount;
+      if (ps.yearMonth === currentYearMonth) {
+        hasPlannedInCurrent = true;
+        thisMonthTotal += ps.estimatedAmount;
+      }
+    } else if (ps.yearMonth === currentYearMonth) {
+      hasConfirmedInCurrent = true;
+    }
+  }
+
+  const advanced = !hasPlannedInCurrent && (hasConfirmedInCurrent || hasSalaryIncomeInCurrentMonth);
+  const month1 = advanced ? nextYearMonth : currentYearMonth;
+  const month2 = advanced ? nextNextYearMonth : nextYearMonth;
+
+  let amount1 = 0;
+  let amount2 = 0;
+  for (const ps of plannedSalaries) {
+    if (ps.status !== 'planned') continue;
+    if (ps.yearMonth === month1) amount1 += ps.estimatedAmount;
+    else if (ps.yearMonth === month2) amount2 += ps.estimatedAmount;
+  }
+
+  return {
+    breakdown: [
+      { yearMonth: month1, amount: amount1 },
+      { yearMonth: month2, amount: amount2 },
+    ],
+    includedTotal: amount1 + amount2,
+    thisMonthTotal,
+    allPlannedTotal,
+    advanced,
+  };
+}
+
+/**
+ * Compute the 2-month debit hold breakdown (cards + cash/e-money subscriptions).
+ * - Includes ALL unsettled card obligations; anything beyond month2 is aggregated into bucket 2
+ *   (with includesLater = true) so buyingPower always reflects credit card payments immediately.
+ * - Includes upcoming cash/e-money subscriptions for both displayed months.
+ * - Advances from [currentYM, nextYM] to [nextYM, nextNextYM] when currentYM has no remaining
+ *   debits and either future debits exist or debits were already completed in currentYM.
+ */
+export function computeDebitHoldBreakdown(
+  allCardDebits: Array<{ dueDate: string; amount: number }>,
+  subscriptions: SubscriptionScheduleInput[],
+  postedSubRuns: Set<string>,
+  today: string,
+  hasCompletedDebitInCurrentMonth: boolean = false
+): {
+  breakdown: [MonthlyScheduleBucket, MonthlyScheduleBucket];
+  upcomingCashDebits: CashDebitScheduleItem[];
+  totalCardHold: number;
+  totalCashDebitHold: number;
+  totalDebitHold: number;
+  advanced: boolean;
+} {
+  const currentYM = today.slice(0, 7);
+  const nextYM = shiftYearMonth(currentYM, 1);
+  const nextNextYM = shiftYearMonth(currentYM, 2);
+
+  let currentCardRemaining = 0;
+  let futureCardRemaining = 0;
+  for (const d of allCardDebits) {
+    if (d.amount <= 0) continue;
+    const ym = d.dueDate.slice(0, 7);
+    if (ym <= currentYM) {
+      currentCardRemaining += d.amount;
+    } else {
+      futureCardRemaining += d.amount;
+    }
+  }
+
+  const currentCashDebits = computeUpcomingCashDebits(subscriptions, postedSubRuns, today, [currentYM]);
+  const currentCashRemaining = currentCashDebits.reduce((sum, item) => sum + item.amount, 0);
+  const currentTotalRemaining = currentCardRemaining + currentCashRemaining;
+
+  let advanced = false;
+  if (currentTotalRemaining === 0) {
+    const futureCashDebits = computeUpcomingCashDebits(subscriptions, postedSubRuns, today, [
+      nextYM,
+      nextNextYM,
+    ]);
+    if (futureCardRemaining > 0 || futureCashDebits.length > 0 || hasCompletedDebitInCurrentMonth) {
+      advanced = true;
+    }
+  }
+
+  const month1 = advanced ? nextYM : currentYM;
+  const month2 = advanced ? nextNextYM : nextYM;
+  const upcomingCashDebits = computeUpcomingCashDebits(subscriptions, postedSubRuns, today, [
+    month1,
+    month2,
+  ]);
+
+  let amount1 = 0;
+  let amount2 = 0;
+  let includesLater = false;
+  let totalCardHold = 0;
+
+  for (const d of allCardDebits) {
+    if (d.amount <= 0) continue;
+    totalCardHold += d.amount;
+    const ym = d.dueDate.slice(0, 7);
+    if (ym <= month1) {
+      amount1 += d.amount;
+    } else {
+      amount2 += d.amount;
+      if (ym > month2) {
+        includesLater = true;
+      }
+    }
+  }
+
+  let totalCashDebitHold = 0;
+  for (const c of upcomingCashDebits) {
+    totalCashDebitHold += c.amount;
+    const ym = c.debitDate.slice(0, 7);
+    if (ym <= month1) {
+      amount1 += c.amount;
+    } else {
+      amount2 += c.amount;
+    }
+  }
+
+  return {
+    breakdown: [
+      { yearMonth: month1, amount: amount1 },
+      { yearMonth: month2, amount: amount2, includesLater },
+    ],
+    upcomingCashDebits,
+    totalCardHold,
+    totalCashDebitHold,
+    totalDebitHold: totalCardHold + totalCashDebitHold,
+    advanced,
+  };
+}
+
+export function computeNextPaydayCashCheck(
+  cashPool: number,
+  allCardDebits: Array<{ dueDate: string; amount: number }>,
+  subscriptions: SubscriptionScheduleInput[],
+  postedSubRuns: ReadonlySet<string | number>,
+  today: string,
+  salaryCompletedInCurrentMonth: boolean
+): NextPaydayCashCheck {
+  const currentYM = today.slice(0, 7);
+  const currentPayday = `${currentYM}-23`;
+  const nextYM = shiftYearMonth(currentYM, 1);
+  const nextPayday = `${nextYM}-23`;
+
+  const nextPaydayDate =
+    today <= currentPayday && !salaryCompletedInCurrentMonth ? currentPayday : nextPayday;
+
+  const targetMonths = nextPaydayDate === currentPayday ? [currentYM] : [currentYM, nextYM];
+  const upcomingCashDebits = computeUpcomingCashDebits(
+    subscriptions,
+    postedSubRuns,
+    today,
+    targetMonths
+  );
+
+  let scheduledDebitTotal = 0;
+  for (const d of allCardDebits) {
+    if (d.amount > 0 && d.dueDate < nextPaydayDate) {
+      scheduledDebitTotal += d.amount;
+    }
+  }
+  for (const c of upcomingCashDebits) {
+    if (c.source === 'cash' && c.debitDate < nextPaydayDate) {
+      scheduledDebitTotal += c.amount;
+    }
+  }
+
+  const shortfall = Math.max(0, scheduledDebitTotal - cashPool);
+  return {
+    nextPaydayDate,
+    scheduledDebitTotal,
+    cashBalance: cashPool,
+    isSufficient: cashPool >= scheduledDebitTotal,
+    shortfall,
+  };
 }
 
 export async function buildDashboardSummary(options?: {
@@ -1190,7 +1422,7 @@ export async function buildDashboardSummary(options?: {
   await runAutoSubscriptions(today);
   await runAutoSettlements(today);
 
-  const { year: todayYear, month: todayMonth, day: todayDay } = parseDateParts(today);
+  const { year: todayYear, month: todayMonth } = parseDateParts(today);
   const currentYearMonth = `${String(todayYear).padStart(4, '0')}-${String(todayMonth).padStart(2, '0')}`;
   const targetYear = options?.year ?? todayYear;
   const monthRange = getMonthRange(currentYearMonth);
@@ -1226,8 +1458,8 @@ export async function buildDashboardSummary(options?: {
        FROM subscriptions
        WHERE active = TRUE`
     ),
-    pool.query<{ subscription_id: number }>(
-      'SELECT subscription_id FROM subscription_runs WHERE billing_year_month = $1',
+    pool.query<{ subscription_id: number; billing_year_month: string }>(
+      'SELECT subscription_id, billing_year_month FROM subscription_runs WHERE billing_year_month >= $1',
       [currentYearMonth]
     ),
   ]);
@@ -1318,59 +1550,89 @@ export async function buildDashboardSummary(options?: {
 
   const totalLiquidBalance = cashPool + paypayBalance + suicaBalance;
 
-  const { cardSummaries, totalCardHold, nextPaymentDebits } = summarizeCardHolds(
+  const { cardSummaries, allCardDebits } = summarizeCardHolds(
     allocated.unsettledByCard,
     allocated.totalUnsettledByCard,
     today
   );
 
-  const postedThisMonthSubIds = new Set(subRunsRes.rows.map((r) => r.subscription_id));
-  const upcomingCashDebits = computeUpcomingCashDebits(
-    activeSubsRes.rows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      amount: Number(r.amount),
-      cycle: r.cycle,
-      billingMonth: r.billing_month !== null ? Number(r.billing_month) : null,
-      billingDay: r.billing_day !== null ? Number(r.billing_day) : null,
-      source: r.source,
-      active: Boolean(r.active),
-      startYearMonth: r.start_year_month,
-    })),
-    postedThisMonthSubIds,
-    today
+  const postedSubRuns = new Set(
+    subRunsRes.rows.map((r) => `${r.subscription_id}:${r.billing_year_month}`)
   );
-  const totalCashDebitHold = upcomingCashDebits.reduce((sum, item) => sum + item.amount, 0);
-  const totalDebitHold = totalCardHold + totalCashDebitHold;
+  const activeSubsNormalized: SubscriptionScheduleInput[] = activeSubsRes.rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    amount: Number(r.amount),
+    cycle: r.cycle,
+    billingMonth: r.billing_month !== null ? Number(r.billing_month) : null,
+    billingDay: r.billing_day !== null ? Number(r.billing_day) : null,
+    source: r.source,
+    active: Boolean(r.active),
+    startYearMonth: r.start_year_month,
+  }));
 
-  let plannedSalaryThisMonth = 0;
-  let plannedSalaryAll = 0;
-  for (const ps of plannedSalaries) {
-    if (ps.status === 'planned') {
-      plannedSalaryAll += ps.estimatedAmount;
-      if (ps.yearMonth === currentYearMonth) {
-        plannedSalaryThisMonth += ps.estimatedAmount;
-      }
-    }
-  }
+  const hasCompletedDebitInCurrentMonth =
+    allocated.settlements.some((s) => s.settlementDate.slice(0, 7) === currentYearMonth) ||
+    activeSubsNormalized.some(
+      (s) => !isCardSource(s.source) && postedSubRuns.has(`${s.id}:${currentYearMonth}`)
+    );
+
+  const {
+    breakdown: debitHoldBreakdown,
+    upcomingCashDebits,
+    totalCardHold,
+    totalCashDebitHold,
+    totalDebitHold,
+  } = computeDebitHoldBreakdown(
+    allCardDebits,
+    activeSubsNormalized,
+    postedSubRuns,
+    today,
+    hasCompletedDebitInCurrentMonth
+  );
+
+  const hasSalaryIncomeInCurrentMonth = incomes.some(
+    (inc) => inc.category === 'salary' && inc.date >= monthRange.start && inc.date <= monthRange.end
+  );
+  const {
+    breakdown: plannedSalaryBreakdown,
+    includedTotal: plannedSalaryIncluded,
+    thisMonthTotal: plannedSalaryThisMonth,
+    allPlannedTotal: plannedSalaryAll,
+    advanced: plannedSalaryAdvanced,
+  } = computePlannedSalaryBreakdown(
+    plannedSalaries,
+    currentYearMonth,
+    hasSalaryIncomeInCurrentMonth
+  );
+
+  const nextPaydayCashCheck = computeNextPaydayCashCheck(
+    cashPool,
+    allCardDebits,
+    activeSubsNormalized,
+    postedSubRuns,
+    today,
+    plannedSalaryAdvanced
+  );
 
   const immediateBuyingPower = totalLiquidBalance - totalDebitHold;
-  const buyingPowerRaw = totalLiquidBalance + plannedSalaryThisMonth - totalDebitHold;
+  const buyingPowerRaw = totalLiquidBalance + plannedSalaryIncluded - totalDebitHold;
   const buyingPower = buyingPowerRaw - settings.safetyBuffer;
 
-  const remainingDaysInMonth = Math.max(1, monthRange.days - todayDay + 1);
+  const allowanceEndDate = getMonthRange(plannedSalaryBreakdown[1].yearMonth).end;
+  const remainingDaysInMonth = diffDaysInclusive(today, allowanceEndDate);
   const dailyAllowance = Math.floor(buyingPower / remainingDaysInMonth);
   const weeklyAllowance = Math.floor(dailyAllowance * Math.min(7, remainingDaysInMonth));
 
   // Chronological check assuming planned salaries are deposited on the 23rd of their yearMonth.
   // Card debits & cash-source subscriptions are drawn from cashPool (bank account).
-  const allNextDebits = [
-    ...nextPaymentDebits,
+  const allScheduledBankDebits = [
+    ...allCardDebits,
     ...upcomingCashDebits
       .filter((d) => d.source === 'cash')
       .map((d) => ({ dueDate: d.debitDate, amount: d.amount })),
   ];
-  const debitShortfall = checkCardDebitShortfall(cashPool, allNextDebits, plannedSalaries);
+  const debitShortfall = checkCardDebitShortfall(cashPool, allScheduledBankDebits, plannedSalaries);
   const nextTotalDebitWarning = debitShortfall !== null;
 
   let status: 'safe' | 'caution' | 'danger' = 'safe';
@@ -1467,16 +1729,21 @@ export async function buildDashboardSummary(options?: {
     totalCashDebitHold,
     totalDebitHold,
     plannedSalaryThisMonth,
+    plannedSalaryIncluded,
     plannedSalaryAll,
+    plannedSalaryBreakdown,
+    debitHoldBreakdown,
     immediateBuyingPower,
     buyingPower,
     buyingPowerRaw,
     remainingDaysInMonth,
+    allowanceEndDate,
     dailyAllowance,
     weeklyAllowance,
     status,
     statusMessage,
     nextTotalDebitWarning,
+    nextPaydayCashCheck,
     thisMonthExpenseTotal,
     thisMonthIncomeTotal,
     todayExpenseTotal,

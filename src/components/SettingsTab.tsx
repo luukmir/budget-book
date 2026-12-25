@@ -30,6 +30,7 @@ import {
 import { calculateCardDueDate } from '../../shared/holidays';
 import { api } from '../lib/api';
 import { formatDateShort, formatYen } from '../lib/format';
+import { InfoButton } from './InfoButton';
 
 interface SettingsTabProps {
   dashboard: DashboardSummary;
@@ -321,15 +322,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
       {/* 1. PayPay & Suica Charge / Deposit (Top of Settings) */}
       <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3.5">
-        <div>
-          <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
-            <ArrowLeftRight className="w-4 h-4 text-neutral-600" />
-            PayPay・Suica 入金（チャージ）
-          </h2>
-          <p className="text-[11px] text-neutral-500 mt-0.5">
-            口座やビューカードからの移動、または単純な残高追加を記録できます
-          </p>
-        </div>
+        <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
+          <ArrowLeftRight className="w-4 h-4 text-neutral-600" />
+          <span>PayPay・Suica 入金（チャージ）</span>
+          <InfoButton
+            title="PayPay・Suica 入金（チャージ）"
+            content="口座やビューカードからの残高移動、または割り勘受取・ポイントなどの単純な残高追加を記録できます。"
+          />
+        </h2>
 
         {/* Current 3-Wallet Balances Strip */}
         <div className="grid grid-cols-3 gap-2">
@@ -554,15 +554,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
       {/* 2. Balance Reconciliation */}
       <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3">
-        <div>
-          <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
-            <Scale className="w-4 h-4 text-neutral-600" />
-            残高合わせ
-          </h2>
-          <p className="text-[11px] text-neutral-500 mt-0.5">
-            手入力のズレが出たら、現金残高・PayPay・Suicaそれぞれの今の実際の残高を入れるだけで調整できます
-          </p>
-        </div>
+        <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
+          <Scale className="w-4 h-4 text-neutral-600" />
+          <span>残高合わせ</span>
+          <InfoButton
+            title="残高合わせ"
+            content="手入力のズレが出たら、現金残高・PayPay・Suicaそれぞれの今の実際の残高を入れるだけで差額を自動調整できます。"
+          />
+        </h2>
 
         {/* Wallet Selector for Reconciliation */}
         <div className="grid grid-cols-3 bg-neutral-100 p-1 rounded-xl">
@@ -646,7 +645,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3">
         <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
           <Settings2 className="w-4 h-4 text-neutral-600" />
-          基本設定・ルール
+          <span>基本設定・ルール</span>
+          <InfoButton
+            title="基本設定・ルール"
+            content="開始時の各残高・余力から除外する安全枠・カードの自動精算を設定します。引き落とし日は三井住友カード(26日)・JCBカード(10日)・ビューカード(4日)で、土日祝は翌平日に調整されます。"
+          />
         </h2>
 
         <form onSubmit={handleSaveSettings} className="space-y-3">
@@ -696,13 +699,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
 
           <label className="flex items-center justify-between p-3 rounded-xl bg-[#f6f7f9] cursor-pointer">
-            <div>
-              <div className="text-xs font-semibold text-neutral-800">
-                引き落とし日にカードを自動精算
-              </div>
-              <div className="text-[11px] text-neutral-500">
-                三井住友カード(26日)・JCBカード(10日)・ビューカード(4日)／土日祝は翌平日
-              </div>
+            <div className="text-xs font-semibold text-neutral-800">
+              引き落とし日にカードを自動精算
             </div>
             <input
               type="checkbox"
@@ -725,15 +723,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
       {/* 4. Quick Input Presets */}
       <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3">
-        <div>
-          <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
-            <Sparkles className="w-4 h-4 text-neutral-600" />
-            クイック入力プリセット
-          </h2>
-          <p className="text-[11px] text-neutral-500">
-            入力画面にワンタップボタンとして並びます
-          </p>
-        </div>
+        <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
+          <Sparkles className="w-4 h-4 text-neutral-600" />
+          <span>クイック入力プリセット</span>
+          <InfoButton
+            title="クイック入力プリセット"
+            content="よく使う支出・収入を登録しておくと、入力画面にワンタップボタンとして並びます。"
+          />
+        </h2>
 
         <div className="flex flex-wrap gap-1.5">
           {presets.map((p) => (
@@ -962,13 +959,14 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
       {/* 6. Export */}
       <section className="rounded-2xl bg-white border border-neutral-200 p-4 flex items-center justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
-            <Download className="w-4 h-4 text-neutral-600" />
-            データバックアップ
-          </h2>
-          <p className="text-[11px] text-neutral-500">JSON / CSV形式で全データを書き出せます</p>
-        </div>
+        <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
+          <Download className="w-4 h-4 text-neutral-600" />
+          <span>データバックアップ</span>
+          <InfoButton
+            title="データバックアップ"
+            content="JSON または CSV 形式で全データをダウンロードしてバックアップできます。"
+          />
+        </h2>
         <div className="flex gap-2">
           <a
             href="/api/export?format=csv"

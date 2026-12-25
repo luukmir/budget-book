@@ -17,6 +17,7 @@ import { formatDateShort, formatYearMonth, formatYen, shiftYearMonth } from '../
 interface SalaryTabProps {
   today: string;
   initialYearMonth?: string | null;
+  targetSeq?: number;
   refreshKey: number;
   onChanged: () => void;
 }
@@ -24,6 +25,7 @@ interface SalaryTabProps {
 export const SalaryTab: React.FC<SalaryTabProps> = ({
   today,
   initialYearMonth,
+  targetSeq,
   refreshKey,
   onChanged,
 }) => {
@@ -33,7 +35,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
     if (initialYearMonth) {
       setYearMonth(initialYearMonth);
     }
-  }, [initialYearMonth]);
+  }, [initialYearMonth, targetSeq]);
 
   const [items, setItems] = useState<PlannedSalary[]>([]);
   const [loading, setLoading] = useState(false);
@@ -230,7 +232,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
           <ChevronLeft className="w-4 h-4" />
         </button>
         <div className="text-center">
-          <div className="text-sm font-bold text-neutral-900">{formatYearMonth(yearMonth)} の給料予定</div>
+          <div className="text-sm font-bold text-neutral-900">{formatYearMonth(yearMonth)}</div>
         </div>
         <button
           type="button"
@@ -245,7 +247,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
       <section className="rounded-2xl bg-white border border-neutral-200 p-4">
         <div className="flex items-end justify-between">
           <div>
-            <div className="text-xs text-neutral-500">給料予定 合計（未確定）</div>
+            <div className="text-xs text-neutral-500">給料見込 合計（未確定）</div>
             <div className="text-3xl font-bold tabular-nums text-neutral-900 mt-0.5">
               {formatYen(plannedTotal)}
             </div>
@@ -267,7 +269,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
             className="flex-1 py-2.5 px-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition"
           >
             <Plus className="w-4 h-4" />
-            給料予定を追加
+            新規追加
           </button>
           <button
             type="button"
@@ -299,7 +301,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
         >
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-bold text-neutral-900">
-              {editingId ? '給料予定を編集' : '給料予定を追加'}
+              {editingId ? '編集' : '新規追加'}
             </h3>
             <button
               type="button"
@@ -385,7 +387,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
       ) : items.length === 0 ? (
         <div className="rounded-2xl bg-white border border-neutral-200 p-8 text-center">
           <Clock className="w-7 h-7 text-neutral-300 mx-auto mb-2" />
-          <p className="text-sm text-neutral-600">{formatYearMonth(yearMonth)} の給料予定はまだありません</p>
+          <p className="text-sm text-neutral-600">{formatYearMonth(yearMonth)} の給料見込はまだありません</p>
           <p className="text-xs text-neutral-400 mt-1">
             ラベル・時給・時間を登録すると概算額が買付余力に反映されます
           </p>
@@ -418,11 +420,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
                         <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 font-bold">
                           反映漏れ（23日超過）
                         </span>
-                      ) : (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-neutral-100 text-neutral-600 font-medium">
-                          予定（23日見込）
-                        </span>
-                      )}
+                      ) : null}
                     </div>
                     <div className="text-xs text-neutral-500 mt-1 tabular-nums">
                       時給 {formatYen(item.hourlyRate)} × <strong className="text-neutral-800">{item.hours}h</strong>
@@ -430,14 +428,6 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
                         <span> {formatYen(item.extraAllowance, true)}</span>
                       )}
                     </div>
-                    {confirmed && item.confirmedAmount !== null && item.confirmedAmount !== undefined && (
-                      <div className="text-[11px] text-emerald-700 mt-1 tabular-nums">
-                        実振込 {formatYen(item.confirmedAmount)}
-                        {item.confirmedDate
-                          ? `（${formatDateShort(item.confirmedDate)} 現金残高反映済・重複なし）`
-                          : '（現金残高反映済）'}
-                      </div>
-                    )}
                   </div>
 
                   <div className="text-right">
@@ -506,7 +496,7 @@ export const SalaryTab: React.FC<SalaryTabProps> = ({
                   「{confirmTarget.label}」の確定金額を反映
                 </h3>
                 <p className="text-xs text-neutral-500">
-                  給料枠の収入として現金残高に加算し、この給料予定を確定済みにします
+                  給料枠の収入として現金残高に加算し、この給料見込を確定済みにします
                 </p>
               </div>
               <button

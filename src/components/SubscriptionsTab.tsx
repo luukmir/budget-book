@@ -23,6 +23,7 @@ import {
 import { getSubscriptionCardDueDate, getSubscriptionCashDebitDate } from '../../shared/holidays';
 import { api } from '../lib/api';
 import { formatDateShort, formatYearMonth, formatYen } from '../lib/format';
+import { InfoButton } from './InfoButton';
 
 interface SubscriptionsTabProps {
   today: string;
@@ -31,8 +32,7 @@ interface SubscriptionsTabProps {
   onChanged: () => void;
 }
 
-interface DraftSubRow {
-  key: string;
+interface DraftSub {
   name: string;
   cycle: SubscriptionCycle;
   amountStr: string;
@@ -66,9 +66,8 @@ const SOURCE_BADGE: Record<ExpenseSource, string> = {
   view: 'bg-purple-50 text-purple-700 border-purple-200',
 };
 
-function makeEmptyRow(defaultSource: ExpenseSource, currentMonth: number): DraftSubRow {
+function makeEmptyDraft(defaultSource: ExpenseSource, currentMonth: number): DraftSub {
   return {
-    key: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     name: '',
     cycle: 'monthly',
     amountStr: '',
@@ -90,10 +89,10 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
 
   const [subs, setSubs] = useState<Subscription[]>([]);
   const [loading, setLoading] = useState(true);
-  const [showBulkForm, setShowBulkForm] = useState(false);
-  const [rows, setRows] = useState<DraftSubRow[]>([
-    makeEmptyRow(defaultExpenseSource, currentMonth),
-  ]);
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [draft, setDraft] = useState<DraftSub>(() =>
+    makeEmptyDraft(defaultExpenseSource, currentMonth)
+  );
   const [applyCurrentMonth, setApplyCurrentMonth] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -115,7 +114,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
       const res = await api.getSubscriptions();
       setSubs(res.subscriptions);
       if (res.subscriptions.length === 0) {
-        setShowBulkForm(true);
+        setShowAddForm(true);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : '読み込みに失敗しました');
@@ -147,42 +146,26 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
     return { activeCount: active.length, monthlyOnly, yearlyOnly, yearlyTotal, monthlyEquivalent };
   }, [subs]);
 
-  const updateRow = (key: string, patch: Partial<DraftSubRow>) => {
-    setRows((prev) => prev.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+  const updateDraft = (patch: Partial<DraftSub>) => {
+    setDraft((prev) => ({ ...prev, ...patch }));
   };
 
-  const removeRow = (key: string) => {
-    setRows((prev) => (prev.length <= 1 ? prev : prev.filter((r) => r.key !== key)));
-  };
-
-  const addEmptyRow = () => {
-    setRows((prev) => [...prev, makeEmptyRow(defaultExpenseSource, currentMonth)]);
-  };
-
-  const addTemplateRow = (tpl: (typeof POPULAR_TEMPLATES)[number]) => {
-    setShowBulkForm(true);
-    setRows((prev) => {
-      const newRow: DraftSubRow = {
-        key: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: tpl.name,
-        cycle: tpl.cycle,
-        amountStr: String(tpl.amount),
-        billingMonth: tpl.billingMonth ?? currentMonth,
-        billingDay: 1,
-        source: defaultExpenseSource,
-      };
-      if (prev.length === 1 && !prev[0].name.trim() && !prev[0].amountStr.trim()) {
-        return [newRow];
-      }
-      return [...prev, newRow];
-    });
+  const applyTemplate = (tpl: (typeof POPULAR_TEMPLATES)[number]) => {
+    setShowAddForm(true);
+    setDraft((prev) => ({
+      ...prev,
+      name: tpl.name,
+      cycle: tpl.cycle,
+      amountStr: String(tpl.amount),
+      billingMonth: tpl.billingMonth ?? currentMonth,
+    }));
   };
 
   const nextYearMonth = `${String(currentMonth === 12 ? currentYear + 1 : currentYear).padStart(4, '0')}-${String(
     currentMonth === 12 ? 1 : currentMonth + 1
   ).padStart(2, '0')}`;
 
-  const getRowDuePreview = (r: DraftSubRow): string | null => {
+  const getDraftDuePreview = (r: DraftSub): string | null => {
     const baseYm = applyCurrentMonth ? currentYearMonth : nextYearMonth;
     const [baseY, baseM] = baseYm.split('-').map(Number);
     const targetYm =
@@ -201,45 +184,43 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
     return `${Number(targetYm.slice(5, 7))}月計上 → ${formatDateShort(due)} 引落`;
   };
 
-  const validDraftCount = useMemo(
-    () => rows.filter((r) => r.name.trim() && Number(r.amountStr) > 0).length,
-    [rows]
-  );
+  const isDraftValid = draft.name.trim().length > 0 && Number(draft.amountStr.replace(/[^\d]/g, '')) > 0;
 
-  const handleBulkSubmit = async (e: React.FormEvent) => {
+  const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const nonEmpty = rows.filter((r) => r.name.trim() || r.amountStr.trim());
-    if (nonEmpty.length === 0) {
-      setError('1件以上のサブスクを入力してください');
+    const trimmedName = draft.name.trim();
+    const amount = Number(draft.amountStr.replace(/[^\d]/g, ''));
+    if (!trimmedName || !amount || amount <= 0) {
+      setError('サービス名と金額を入力してください');
       return;
     }
-
-    const payloadItems = nonEmpty.map((r) => ({
-      name: r.name.trim(),
-      amount: Number(r.amountStr.replace(/[^\d]/g, '')),
-      cycle: r.cycle,
-      billingMonth: r.cycle === 'yearly' ? r.billingMonth : null,
-      billingDay: !isCardSource(r.source) ? r.billingDay : null,
-      source: r.source,
-    }));
 
     setSubmitting(true);
     setError(null);
     try {
       const res = await api.bulkCreateSubscriptions({
-        items: payloadItems,
+        items: [
+          {
+            name: trimmedName,
+            amount,
+            cycle: draft.cycle,
+            billingMonth: draft.cycle === 'yearly' ? draft.billingMonth : null,
+            billingDay: !isCardSource(draft.source) ? draft.billingDay : null,
+            source: draft.source,
+          },
+        ],
         applyCurrentMonth,
       });
       setSubs(res.subscriptions);
-      setRows([makeEmptyRow(defaultExpenseSource, currentMonth)]);
-      setShowBulkForm(false);
+      setDraft(makeEmptyDraft(defaultExpenseSource, currentMonth));
+      setShowAddForm(false);
       showMessage(
-        `${res.createdCount}件のサブスクを一括登録しました` +
-          (res.postedCount > 0 ? `（今月分 ${res.postedCount}件を支出へ反映済み）` : '')
+        `「${trimmedName}」を追加しました` +
+          (res.postedCount > 0 ? '（今月分を支出へ反映済み）' : '')
       );
       onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '一括登録に失敗しました');
+      setError(err instanceof Error ? err.message : '追加に失敗しました');
     } finally {
       setSubmitting(false);
     }
@@ -327,7 +308,11 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
           <div>
             <div className="text-xs text-neutral-500 flex items-center gap-1.5">
               <Repeat className="w-3.5 h-3.5" />
-              サブスク月額換算（有効 {totals.activeCount}件）
+              <span>定額支払 月額換算（有効 {totals.activeCount}件）</span>
+              <InfoButton
+                title="定額支払の自動計上"
+                content="毎月分・該当月の年額分を自動で支出に計上します。カード払いは登録月の翌月支払日（土日祝は翌平日）、現金払いは指定日に現金残高から自動減算されます。"
+              />
             </div>
             <div className="text-3xl font-bold tabular-nums text-neutral-900 mt-0.5">
               {formatYen(totals.monthlyEquivalent)}
@@ -345,26 +330,20 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
           </div>
         </div>
 
-        <p className="text-[11px] text-neutral-500 mt-2.5 leading-relaxed">
-          毎月分・該当月の年額分を自動で支出に計上します。カード払いは
-          <strong className="text-neutral-800">登録月の翌月支払日（土日祝は翌平日）</strong>
-          、現金払いは<strong className="text-neutral-800">指定日</strong>に現金残高から自動減算されます。
-        </p>
-
         <button
           type="button"
-          onClick={() => setShowBulkForm((v) => !v)}
+          onClick={() => setShowAddForm((v) => !v)}
           className="mt-3.5 w-full py-2.5 px-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition"
         >
-          {showBulkForm ? (
+          {showAddForm ? (
             <>
               <X className="w-4 h-4" />
-              一括登録フォームを閉じる
+              閉じる
             </>
           ) : (
             <>
               <Plus className="w-4 h-4" />
-              サブスクを一括登録する
+              新規追加
             </>
           )}
         </button>
@@ -381,185 +360,158 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         </div>
       )}
 
-      {/* Bulk Registration Panel */}
-      {showBulkForm && (
+      {/* Single Item Add Form */}
+      {showAddForm && (
         <form
-          onSubmit={handleBulkSubmit}
-          className="rounded-2xl bg-white border border-neutral-300 p-4 space-y-3.5"
+          onSubmit={handleAddSubmit}
+          className="rounded-2xl bg-white border border-neutral-300 p-4 space-y-3"
         >
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-neutral-900">サブスク一括登録</h3>
-            <span className="text-[11px] text-neutral-500">複数行まとめて追加</span>
+            <h3 className="text-sm font-bold text-neutral-900">新規追加</h3>
+            <button
+              type="button"
+              onClick={() => setShowAddForm(false)}
+              className="p-1 text-neutral-400 hover:text-neutral-900"
+              aria-label="閉じる"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
 
-          <div>
-            <div className="text-[10px] text-neutral-500 mb-1.5">定番からワンタップで行を追加:</div>
-            <div className="flex flex-wrap gap-1.5">
-              {POPULAR_TEMPLATES.map((tpl) => (
-                <button
-                  key={tpl.name}
-                  type="button"
-                  onClick={() => addTemplateRow(tpl)}
-                  className="px-2.5 py-1 rounded-full bg-neutral-100 hover:bg-neutral-200 text-[11px] text-neutral-700 transition"
-                >
-                  ＋{tpl.name}
-                  <span className="text-neutral-400 ml-1">
-                    {tpl.cycle === 'yearly' ? '年' : '月'}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="space-y-2.5">
-            {rows.map((row, idx) => (
-              <div
-                key={row.key}
-                className="rounded-xl bg-[#f6f7f9] border border-neutral-200 p-3 space-y-2.5"
+          <div className="flex flex-wrap gap-1.5">
+            {POPULAR_TEMPLATES.map((tpl) => (
+              <button
+                key={tpl.name}
+                type="button"
+                onClick={() => applyTemplate(tpl)}
+                className="px-2.5 py-1 rounded-full bg-neutral-100 hover:bg-neutral-200 text-[11px] text-neutral-700 transition"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-bold text-neutral-400">#{idx + 1}</span>
-                  <div className="grid grid-cols-2 bg-neutral-200/80 p-0.5 rounded-lg">
-                    <button
-                      type="button"
-                      onClick={() => updateRow(row.key, { cycle: 'monthly' })}
-                      className={`px-3 py-1 rounded-md text-[11px] font-semibold transition ${
-                        row.cycle === 'monthly'
-                          ? 'bg-white text-neutral-900 shadow-xs'
-                          : 'text-neutral-500'
-                      }`}
-                    >
-                      月ごと
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => updateRow(row.key, { cycle: 'yearly' })}
-                      className={`px-3 py-1 rounded-md text-[11px] font-semibold transition ${
-                        row.cycle === 'yearly'
-                          ? 'bg-white text-neutral-900 shadow-xs'
-                          : 'text-neutral-500'
-                      }`}
-                    >
-                      年ごと
-                    </button>
-                  </div>
-                  {rows.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => removeRow(row.key)}
-                      className="p-1 text-neutral-400 hover:text-red-600"
-                      aria-label="行を削除"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-12 gap-2">
-                  <div className={row.cycle === 'yearly' ? 'col-span-5' : 'col-span-7'}>
-                    <input
-                      type="text"
-                      value={row.name}
-                      onChange={(e) => updateRow(row.key, { name: e.target.value })}
-                      placeholder="サービス名"
-                      className="w-full rounded-lg bg-white border border-neutral-200 focus:border-neutral-900 px-2.5 py-2 text-xs text-neutral-900 outline-none"
-                    />
-                  </div>
-                  <div className={row.cycle === 'yearly' ? 'col-span-4' : 'col-span-5'}>
-                    <div className="flex items-center rounded-lg bg-white border border-neutral-200 focus-within:border-neutral-900 px-2.5 py-2">
-                      <span className="text-xs text-neutral-400 mr-1">¥</span>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        value={row.amountStr}
-                        onChange={(e) =>
-                          updateRow(row.key, {
-                            amountStr: e.target.value.replace(/[^\d]/g, ''),
-                          })
-                        }
-                        placeholder={row.cycle === 'yearly' ? '年額' : '月額'}
-                        className="w-full bg-transparent text-xs font-bold tabular-nums text-neutral-900 outline-none"
-                      />
-                    </div>
-                  </div>
-                  {row.cycle === 'yearly' && (
-                    <div className="col-span-3">
-                      <select
-                        value={row.billingMonth}
-                        onChange={(e) =>
-                          updateRow(row.key, { billingMonth: Number(e.target.value) })
-                        }
-                        className="w-full rounded-lg bg-white border border-neutral-300 px-2 py-2 text-xs font-semibold text-neutral-900 outline-none"
-                        aria-label="請求月"
-                      >
-                        {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
-                          <option key={m} value={m}>
-                            {m}月
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 gap-1.5">
-                  {WALLET_SOURCES.flatMap((w, i) => [w, CARD_SOURCES[i]]).map((src) => {
-                    const active = row.source === src;
-                    return (
-                      <button
-                        key={src}
-                        type="button"
-                        onClick={() => updateRow(row.key, { source: src })}
-                        className={`py-1.5 px-2 rounded-lg text-[11px] border transition whitespace-nowrap ${
-                          active
-                            ? SOURCE_BADGE[src] + ' font-bold'
-                            : 'bg-white border-neutral-200 text-neutral-500 hover:text-neutral-900'
-                        }`}
-                      >
-                        {SOURCE_LABELS[src]}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {!isCardSource(row.source) && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg bg-white border border-neutral-200 px-2.5 py-1.5">
-                    <span className="text-[11px] font-medium text-neutral-600">
-                      {SOURCE_LABELS[row.source]}引き落とし日
-                    </span>
-                    <select
-                      value={row.billingDay}
-                      onChange={(e) =>
-                        updateRow(row.key, { billingDay: Number(e.target.value) })
-                      }
-                      className="rounded-md bg-[#f6f7f9] border border-neutral-300 px-2 py-1 text-xs font-semibold text-neutral-900 outline-none"
-                      aria-label="現金引き落とし日"
-                    >
-                      {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
-                        <option key={d} value={d}>
-                          {d === 31 ? '31日（月末）' : `${d}日`}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div className="text-[10px] text-neutral-500 flex items-center gap-1">
-                  <CreditCard className="w-3 h-3 text-neutral-400 shrink-0" />
-                  <span>{getRowDuePreview(row)}</span>
-                </div>
-              </div>
+                {tpl.name}
+                <span className="text-neutral-400 ml-1">
+                  {tpl.cycle === 'yearly' ? '年' : '月'}
+                </span>
+              </button>
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={addEmptyRow}
-            className="w-full py-2 rounded-xl border border-dashed border-neutral-300 hover:border-neutral-500 text-xs text-neutral-600 hover:text-neutral-900 flex items-center justify-center gap-1 transition"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            行を追加する
-          </button>
+          <div className="grid grid-cols-2 bg-neutral-100 p-1 rounded-xl">
+            <button
+              type="button"
+              onClick={() => updateDraft({ cycle: 'monthly' })}
+              className={`py-1.5 rounded-lg text-xs font-semibold transition ${
+                draft.cycle === 'monthly'
+                  ? 'bg-white text-neutral-900 shadow-xs'
+                  : 'text-neutral-500'
+              }`}
+            >
+              月ごと
+            </button>
+            <button
+              type="button"
+              onClick={() => updateDraft({ cycle: 'yearly' })}
+              className={`py-1.5 rounded-lg text-xs font-semibold transition ${
+                draft.cycle === 'yearly'
+                  ? 'bg-white text-neutral-900 shadow-xs'
+                  : 'text-neutral-500'
+              }`}
+            >
+              年ごと
+            </button>
+          </div>
+
+          <div className="grid grid-cols-12 gap-2">
+            <div className={draft.cycle === 'yearly' ? 'col-span-5' : 'col-span-7'}>
+              <input
+                type="text"
+                value={draft.name}
+                onChange={(e) => updateDraft({ name: e.target.value })}
+                placeholder="サービス名"
+                className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 focus:border-neutral-900 focus:bg-white px-3 py-2 text-sm text-neutral-900 outline-none"
+              />
+            </div>
+            <div className={draft.cycle === 'yearly' ? 'col-span-4' : 'col-span-5'}>
+              <div className="flex items-center rounded-xl bg-[#f6f7f9] border border-neutral-200 focus-within:border-neutral-900 focus-within:bg-white px-2.5 py-2">
+                <span className="text-xs text-neutral-400 mr-1">¥</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={draft.amountStr}
+                  onChange={(e) =>
+                    updateDraft({
+                      amountStr: e.target.value.replace(/[^\d]/g, ''),
+                    })
+                  }
+                  placeholder={draft.cycle === 'yearly' ? '年額' : '月額'}
+                  className="w-full bg-transparent text-sm font-bold tabular-nums text-neutral-900 outline-none"
+                />
+              </div>
+            </div>
+            {draft.cycle === 'yearly' && (
+              <div className="col-span-3">
+                <select
+                  value={draft.billingMonth}
+                  onChange={(e) =>
+                    updateDraft({ billingMonth: Number(e.target.value) })
+                  }
+                  className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-2 py-2 text-sm font-semibold text-neutral-900 outline-none"
+                  aria-label="請求月"
+                >
+                  {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                    <option key={m} value={m}>
+                      {m}月
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5">
+            {WALLET_SOURCES.flatMap((w, i) => [w, CARD_SOURCES[i]]).map((src) => {
+              const active = draft.source === src;
+              return (
+                <button
+                  key={src}
+                  type="button"
+                  onClick={() => updateDraft({ source: src })}
+                  className={`py-2 px-2 rounded-xl text-xs border transition whitespace-nowrap ${
+                    active
+                      ? SOURCE_BADGE[src] + ' font-bold'
+                      : 'bg-white border-neutral-200 text-neutral-500 hover:text-neutral-900'
+                  }`}
+                >
+                  {SOURCE_LABELS[src]}
+                </button>
+              );
+            })}
+          </div>
+
+          {!isCardSource(draft.source) && (
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2">
+              <span className="text-xs font-medium text-neutral-600">
+                {SOURCE_LABELS[draft.source]}引き落とし日
+              </span>
+              <select
+                value={draft.billingDay}
+                onChange={(e) =>
+                  updateDraft({ billingDay: Number(e.target.value) })
+                }
+                className="rounded-lg bg-white border border-neutral-300 px-2 py-1 text-xs font-semibold text-neutral-900 outline-none"
+                aria-label="引き落とし日"
+              >
+                {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                  <option key={d} value={d}>
+                    {d === 31 ? '31日（月末）' : `${d}日`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="text-[11px] text-neutral-500 flex items-center gap-1.5">
+            <CreditCard className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+            <span>{getDraftDuePreview(draft)}</span>
+          </div>
 
           <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#f6f7f9] border border-neutral-200 cursor-pointer">
             <input
@@ -573,19 +525,17 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                 今月分（{formatYearMonth(currentYearMonth)}）から対象にする
               </div>
               <div className="text-[11px] text-neutral-500">
-                カード払いは今月計上、現金払いは指定日に現金残高から自動減算されます（今月分を手動入力済みの場合はチェックを外すと来月から適用）
+                オフにすると来月から適用されます
               </div>
             </div>
           </label>
 
           <button
             type="submit"
-            disabled={submitting || validDraftCount === 0}
+            disabled={submitting || !isDraftValid}
             className="w-full py-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-sm disabled:opacity-40 transition"
           >
-            {submitting
-              ? '登録中...'
-              : `${validDraftCount || rows.length}件のサブスクを一括登録する`}
+            {submitting ? '追加中...' : '追加する'}
           </button>
         </form>
       )}
@@ -596,9 +546,9 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
       ) : subs.length === 0 ? (
         <div className="rounded-2xl bg-white border border-neutral-200 p-6 text-center">
           <CalendarClock className="w-7 h-7 text-neutral-300 mx-auto mb-2" />
-          <p className="text-sm text-neutral-600">登録済みのサブスクはまだありません</p>
+          <p className="text-sm text-neutral-600">登録済みの定額支払はまだありません</p>
           <p className="text-xs text-neutral-400 mt-1">
-            上のフォームから月額・年額サブスクをまとめて登録できます
+            「新規追加」から月額・年額の支払いを登録できます
           </p>
         </div>
       ) : (
@@ -718,7 +668,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
             className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white border border-neutral-200 p-5 space-y-3.5 shadow-xl max-h-[calc(92dvh-env(safe-area-inset-top))] overflow-y-auto overscroll-contain safe-bottom"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-neutral-900">サブスクを編集</h3>
+              <h3 className="text-base font-bold text-neutral-900">定額支払を編集</h3>
               <button
                 type="button"
                 onClick={() => setEditTarget(null)}

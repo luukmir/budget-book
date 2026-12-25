@@ -258,3 +258,28 @@ export function getMonthRange(yearMonth: string): { start: string; end: string; 
     days,
   };
 }
+
+/**
+ * Shift a YYYY-MM string by deltaMonths (positive or negative).
+ */
+export function shiftYearMonth(ym: string, deltaMonths: number): string {
+  const [y, m] = ym.split('-').map(Number);
+  const total = y * 12 + (m - 1) + deltaMonths;
+  const ny = Math.floor(total / 12);
+  const nm = (total % 12) + 1;
+  return `${String(ny).padStart(4, '0')}-${String(nm).padStart(2, '0')}`;
+}
+
+/**
+ * Inclusive number of calendar days between startDateStr and endDateStr (YYYY-MM-DD).
+ */
+export function diffDaysInclusive(startDateStr: string, endDateStr: string): number {
+  const s = parseDateParts(startDateStr);
+  const e = parseDateParts(endDateStr);
+  const msPerDay = 24 * 60 * 60 * 1000;
+  const diff = Math.round(
+    (toUtcDate(e.year, e.month, e.day).getTime() - toUtcDate(s.year, s.month, s.day).getTime()) /
+      msPerDay
+  );
+  return Math.max(1, diff + 1);
+}

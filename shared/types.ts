@@ -289,6 +289,20 @@ export interface AssetOverview {
   history: AssetHistoryPoint[];
 }
 
+export interface MonthlyScheduleBucket {
+  yearMonth: string; // YYYY-MM
+  amount: number;
+  includesLater?: boolean; // true when this bucket also aggregates unsettled debits after yearMonth
+}
+
+export interface NextPaydayCashCheck {
+  nextPaydayDate: string; // YYYY-MM-DD (次の23日基準の給料日)
+  scheduledDebitTotal: number; // 次回給料日前日までの口座引落総額（カード＋現金サブスク）
+  cashBalance: number; // 現在の現金残高 (cashPool)
+  isSufficient: boolean; // cashBalance >= scheduledDebitTotal
+  shortfall: number; // Math.max(0, scheduledDebitTotal - cashBalance)
+}
+
 export interface DashboardSummary {
   today: string; // YYYY-MM-DD (JST)
   currentYearMonth: string; // YYYY-MM
@@ -297,20 +311,25 @@ export interface DashboardSummary {
   paypayBalance: number; // 現在のPayPay残高
   suicaBalance: number; // 現在のSuica残高
   totalLiquidBalance: number; // 現金残高＋PayPay＋Suica 合計
-  totalCardHold: number; // カード拘束金合計（各カードの次回支払い分のみ）
-  totalCashDebitHold: number; // 今月の現金・電子マネー引き落とし予定（未実行の定額サブスク）合計
+  totalCardHold: number; // カード拘束金合計（全未精算カード残高）
+  totalCashDebitHold: number; // 表示2ヶ月分の現金・電子マネー引き落とし予定（未実行の定額サブスク）合計
   totalDebitHold: number; // 引き落とし拘束金合計 = totalCardHold + totalCashDebitHold
-  plannedSalaryThisMonth: number; // 今月の未確定予定給料合計
+  plannedSalaryThisMonth: number; // カレンダー当月の未確定予定給料合計
+  plannedSalaryIncluded: number; // 買付余力に反映中の予定給料合計（表示2ヶ月分）
   plannedSalaryAll: number; // 全未確定予定給料合計
+  plannedSalaryBreakdown: [MonthlyScheduleBucket, MonthlyScheduleBucket]; // 給料予定の2ヶ月内訳（当月確定済みなら翌月・翌々月へ進行）
+  debitHoldBreakdown: [MonthlyScheduleBucket, MonthlyScheduleBucket]; // 引落予定の2ヶ月内訳（2段目は翌月以降を合算、当月完了なら進行）
   immediateBuyingPower: number; // 手元買付余力 = totalLiquidBalance - totalDebitHold
-  buyingPower: number; // 買付余力（今月見込込み） = totalLiquidBalance + plannedSalaryThisMonth - totalDebitHold - safetyBuffer
+  buyingPower: number; // 買付余力（2ヶ月見込込み） = totalLiquidBalance + plannedSalaryIncluded - totalDebitHold - safetyBuffer
   buyingPowerRaw: number; // 安全枠控除前の買付余力
-  remainingDaysInMonth: number; // 今日含む月末までの日数
+  remainingDaysInMonth: number; // 今日含む計算対象期末（翌月末等）までの残り日数
+  allowanceEndDate: string; // 1日目安の計算対象期末日 (YYYY-MM-DD)
   dailyAllowance: number; // 1日あたり使える目安
   weeklyAllowance: number; // 1週間あたり使える目安
   status: 'safe' | 'caution' | 'danger';
   statusMessage: string;
-  nextTotalDebitWarning: boolean; // 直近の引き落とし額が現金プールを上回る警告
+  nextTotalDebitWarning: boolean; // 今後の引き落とし額が現金プールを上回る警告
+  nextPaydayCashCheck: NextPaydayCashCheck;
   thisMonthExpenseTotal: number;
   thisMonthIncomeTotal: number;
   todayExpenseTotal: number;

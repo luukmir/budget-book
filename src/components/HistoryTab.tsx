@@ -181,6 +181,16 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
     }
   };
 
+  const isCurrentPeriod = useMemo(() => {
+    if (view === 'monthly') {
+      return anchorDate.slice(0, 7) === today.slice(0, 7);
+    }
+    if (view === 'weekly' && txData) {
+      return today >= txData.start && today <= txData.end;
+    }
+    return anchorDate === today;
+  }, [view, anchorDate, today, txData]);
+
   const periodLabel = useMemo(() => {
     if (!txData) return '';
     if (view === 'daily') return formatDateFull(txData.start);
@@ -281,7 +291,7 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({
           <div className="text-sm font-bold text-neutral-900 tabular-nums">
             {periodLabel || '...'}
           </div>
-          {anchorDate !== today && (
+          {!isCurrentPeriod && (
             <button
               type="button"
               onClick={() => setAnchorDate(today)}

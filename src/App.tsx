@@ -26,7 +26,7 @@ const MAX_PULL = 84;
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>('dashboard');
   const [recurringSubTab, setRecurringSubTab] = useState<RecurringSubTab>('salary');
-  const [salaryTargetMonth, setSalaryTargetMonth] = useState<string | null>(null);
+  const [salaryTarget, setSalaryTarget] = useState<{ yearMonth: string; seq: number } | null>(null);
   const [selectedYear, setSelectedYear] = useState<number>(() => new Date().getFullYear());
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [presets, setPresets] = useState<QuickPreset[]>([]);
@@ -177,7 +177,9 @@ export const App: React.FC = () => {
                 onChangeYear={setSelectedYear}
                 onOpenSettle={(card) => setSettleTarget(card)}
                 onGoSalaryTab={(ym?: string) => {
-                  if (ym) setSalaryTargetMonth(ym);
+                  if (ym) {
+                    setSalaryTarget((prev) => ({ yearMonth: ym, seq: (prev?.seq ?? 0) + 1 }));
+                  }
                   setRecurringSubTab('salary');
                   setActiveTab('recurring');
                 }}
@@ -185,7 +187,6 @@ export const App: React.FC = () => {
                   setRecurringSubTab('subscriptions');
                   setActiveTab('recurring');
                 }}
-                onGoHistoryTab={() => setActiveTab('history')}
                 onGoReconcile={() => setActiveTab('settings')}
               />
             )}
@@ -209,7 +210,7 @@ export const App: React.FC = () => {
                         : 'text-neutral-600 hover:text-neutral-900'
                     }`}
                   >
-                    給料予定
+                    給料見込
                   </button>
                   <button
                     type="button"
@@ -220,14 +221,15 @@ export const App: React.FC = () => {
                         : 'text-neutral-600 hover:text-neutral-900'
                     }`}
                   >
-                    サブスク一括管理
+                    定額支払
                   </button>
                 </div>
 
                 {recurringSubTab === 'salary' ? (
                   <SalaryTab
                     today={dashboard.today}
-                    initialYearMonth={salaryTargetMonth}
+                    initialYearMonth={salaryTarget?.yearMonth}
+                    targetSeq={salaryTarget?.seq}
                     refreshKey={refreshKey}
                     onChanged={triggerRefresh}
                   />
@@ -304,7 +306,7 @@ export const App: React.FC = () => {
                 </span>
               )}
             </div>
-            <span className="text-[10px] font-semibold">給料・サブスク</span>
+            <span className="text-[10px] font-semibold">定額</span>
           </button>
 
           <button
@@ -332,7 +334,6 @@ export const App: React.FC = () => {
           today={dashboard.today}
           defaultExpenseSource={dashboard.settings.defaultExpenseSource}
           presets={presets}
-          recentNames={dashboard.recentNames}
           unconfirmedPlannedSalaries={dashboard.unconfirmedPlannedSalaries}
           initialTab={entryInitialTab}
           editTarget={editTarget}

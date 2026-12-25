@@ -515,7 +515,7 @@ app.post('/api/planned-salaries/:id/confirm', async (c) => {
     const incomeMemo =
       typeof body.memo === 'string' && body.memo.trim()
         ? body.memo.trim()
-        : `${ps.yearMonth} 給料予定確定 (${ps.hourlyRate.toLocaleString()}円 × ${ps.hours}h)`;
+        : `${ps.yearMonth} 給料見込確定 (${ps.hourlyRate.toLocaleString()}円 × ${ps.hours}h)`;
 
     const incRes = await client.query(
       `INSERT INTO incomes (category, name, amount, date, planned_salary_id, memo)
@@ -562,7 +562,7 @@ app.post('/api/planned-salaries/copy-prev', async (c) => {
   );
 
   if (prevRows.length === 0) {
-    return c.json({ error: `${prevYm} にコピー元の給料予定がありません` }, 404);
+    return c.json({ error: `${prevYm} にコピー元の給料見込がありません` }, 404);
   }
 
   const created = [];

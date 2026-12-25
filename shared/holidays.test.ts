@@ -2,16 +2,21 @@ import { describe, expect, it } from 'vitest';
 import {
   adjustToNextBusinessDay,
   calculateCardDueDate,
+  diffDaysInclusive,
   getCardPaymentDateForMonth,
   getJapaneseBankHolidays,
   getMonthRange,
   getSubscriptionCardDueDate,
   getSubscriptionCashDebitDate,
   getSundayWeekRange,
+  shiftYearMonth,
 } from './holidays.js';
 import {
   allocateCardSettlements,
   checkCardDebitShortfall,
+  computeDebitHoldBreakdown,
+  computeNextPaydayCashCheck,
+  computePlannedSalaryBreakdown,
   computeUpcomingCashDebits,
   getOverdueUnconfirmedSalaries,
   getSubscriptionPostingDateIfDue,
@@ -214,7 +219,7 @@ describe('Japanese bank holidays & card due dates', () => {
     expect(nextMonth.map((x) => x.id)).toEqual([1]);
   });
 
-  it('counts only each card next payment amount in totalCardHold and excludes later-month payments', () => {
+  it('counts all unsettled card balances in totalCardHold while preserving next/later split', () => {
     const now = new Date();
     const today = '2026-12-08';
     // Next payment dates as of 2026-12-08:
@@ -287,14 +292,15 @@ describe('Japanese bank holidays & card due dates', () => {
       { smbc: 0, jcb: 0, view: 0 }
     );
 
-    const { cardSummaries, totalCardHold, nextPaymentDebits } = summarizeCardHolds(
+    const { cardSummaries, totalCardHold, allCardDebits, nextPaymentDebits } = summarizeCardHolds(
       allocated.unsettledByCard,
       allocated.totalUnsettledByCard,
       today
     );
 
-    // Only next payment per card: 30,000 + 10,000 + 5,000 = 45,000 (not 88,000)
-    expect(totalCardHold).toBe(45000);
+    // All unsettled card balances: 50,000 + 25,000 + 13,000 = 88,000
+    expect(totalCardHold).toBe(88000);
+    expect(allCardDebits).toHaveLength(6);
 
     const smbc = cardSummaries.find((c) => c.card.id === 'smbc')!;
     const jcb = cardSummaries.find((c) => c.card.id === 'jcb')!;
@@ -321,15 +327,16 @@ describe('Japanese bank holidays & card due dates', () => {
       { dueDate: '2027-01-04', amount: 5000 },
     ]);
 
-    // Later-month debits should not trigger shortfall when only current month salary is registered
+    // Later-month debits are covered when next-month salary is also registered
     expect(
-      checkCardDebitShortfall(20000, nextPaymentDebits, [
+      checkCardDebitShortfall(20000, allCardDebits, [
         { yearMonth: '2026-12', estimatedAmount: 40000, status: 'planned' },
+        { yearMonth: '2027-01', estimatedAmount: 40000, status: 'planned' },
       ])
     ).toBeNull();
   });
 
-  it('does not pull later payments into totalCardHold after early full settlement of next payment', () => {
+  it('keeps remaining later payments in totalCardHold after settling the next payment', () => {
     const now = new Date();
     const allocated = allocateCardSettlements(
       [
@@ -364,7 +371,7 @@ describe('Japanese bank holidays & card due dates', () => {
     );
 
     const smbc = cardSummaries.find((c) => c.card.id === 'smbc')!;
-    expect(totalCardHold).toBe(0);
+    expect(totalCardHold).toBe(20000);
     expect(smbc.nextPaymentAmount).toBe(0);
     expect(smbc.laterPaymentAmount).toBe(20000);
     expect(smbc.unsettledTotal).toBe(20000);
@@ -695,7 +702,7 @@ describe('Japanese bank holidays & card due dates', () => {
     expect(viewSummary.nextPaymentDate).toBe('2027-01-04');
     expect(viewSummary.nextPaymentAmount).toBe(1500);
     expect(viewSummary.laterPaymentAmount).toBe(5000);
-    expect(totalCardHold).toBe(1500);
+    expect(totalCardHold).toBe(6500);
   });
 
   it('treats paypay and suica subscriptions as immediate wallet debits on billingDay', () => {
@@ -750,5 +757,291 @@ describe('Japanese bank holidays & card due dates', () => {
         cycle: 'monthly',
       },
     ]);
+  });
+
+  it('computes 2-month planned salary breakdown and advances months when current month is fully confirmed', () => {
+    // Unconfirmed salary in current month -> stays [2026-12, 2027-01]
+    const beforeConfirm = computePlannedSalaryBreakdown(
+      [
+        { yearMonth: '2026-12', estimatedAmount: 80000, status: 'planned' },
+        { yearMonth: '2026-12', estimatedAmount: 20000, status: 'confirmed' },
+        { yearMonth: '2027-01', estimatedAmount: 90000, status: 'planned' },
+        { yearMonth: '2027-02', estimatedAmount: 70000, status: 'planned' },
+      ],
+      '2026-12'
+    );
+    expect(beforeConfirm.advanced).toBe(false);
+    expect(beforeConfirm.breakdown).toEqual([
+      { yearMonth: '2026-12', amount: 80000 },
+      { yearMonth: '2027-01', amount: 90000 },
+    ]);
+    expect(beforeConfirm.includedTotal).toBe(170000);
+    expect(beforeConfirm.thisMonthTotal).toBe(80000);
+    expect(beforeConfirm.allPlannedTotal).toBe(240000);
+
+    // All current-month planned salaries confirmed -> advances to [2027-01, 2027-02]
+    const afterConfirm = computePlannedSalaryBreakdown(
+      [
+        { yearMonth: '2026-12', estimatedAmount: 80000, status: 'confirmed' },
+        { yearMonth: '2026-12', estimatedAmount: 20000, status: 'confirmed' },
+        { yearMonth: '2027-01', estimatedAmount: 90000, status: 'planned' },
+        { yearMonth: '2027-02', estimatedAmount: 70000, status: 'planned' },
+      ],
+      '2026-12'
+    );
+    expect(afterConfirm.advanced).toBe(true);
+    expect(afterConfirm.breakdown).toEqual([
+      { yearMonth: '2027-01', amount: 90000 },
+      { yearMonth: '2027-02', amount: 70000 },
+    ]);
+    expect(afterConfirm.includedTotal).toBe(160000);
+
+    // No salaries registered at all in current month -> stays [2026-12, 2027-01]
+    const emptyCurrent = computePlannedSalaryBreakdown(
+      [{ yearMonth: '2027-01', estimatedAmount: 90000, status: 'planned' }],
+      '2026-12',
+      false
+    );
+    expect(emptyCurrent.advanced).toBe(false);
+    expect(emptyCurrent.breakdown).toEqual([
+      { yearMonth: '2026-12', amount: 0 },
+      { yearMonth: '2027-01', amount: 90000 },
+    ]);
+
+    // Direct salary income in current month with no planned rows -> advances to [2027-01, 2027-02]
+    const directIncomeCurrent = computePlannedSalaryBreakdown(
+      [
+        { yearMonth: '2027-01', estimatedAmount: 90000, status: 'planned' },
+        { yearMonth: '2027-02', estimatedAmount: 85000, status: 'planned' },
+      ],
+      '2026-12',
+      true
+    );
+    expect(directIncomeCurrent.advanced).toBe(true);
+    expect(directIncomeCurrent.breakdown).toEqual([
+      { yearMonth: '2027-01', amount: 90000 },
+      { yearMonth: '2027-02', amount: 85000 },
+    ]);
+  });
+
+  it('computes 2-month debit hold breakdown including later-month card debits and 2-month cash subscriptions, and advances when current month finishes', () => {
+    const subs = [
+      {
+        id: 1,
+        name: '家賃',
+        amount: 60000,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 27,
+        source: 'cash' as const,
+        active: true,
+        startYearMonth: '2026-10',
+      },
+      {
+        id: 2,
+        name: 'ジム',
+        amount: 7700,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 10,
+        source: 'cash' as const,
+        active: true,
+        startYearMonth: '2026-10',
+      },
+    ];
+
+    // On 2026-12-14:
+    // - Dec remaining: SMBC 12/28 (30,000) + 家賃 12/27 (60,000) = 90,000 (ジム 12/10 already posted)
+    // - Jan+ remaining: SMBC 1/26 (20,000) + View 2/4 (8,000) + ジム 1/10 (7,700) + 家賃 1/27 (60,000) = 95,700
+    const midDec = computeDebitHoldBreakdown(
+      [
+        { dueDate: '2026-12-28', amount: 30000 },
+        { dueDate: '2027-01-26', amount: 20000 },
+        { dueDate: '2027-02-04', amount: 8000 },
+      ],
+      subs,
+      new Set(['2:2026-12']),
+      '2026-12-14',
+      true
+    );
+    expect(midDec.advanced).toBe(false);
+    expect(midDec.breakdown).toEqual([
+      { yearMonth: '2026-12', amount: 90000 },
+      { yearMonth: '2027-01', amount: 95700, includesLater: true },
+    ]);
+    expect(midDec.totalCardHold).toBe(58000);
+    expect(midDec.totalCashDebitHold).toBe(127700);
+    expect(midDec.totalDebitHold).toBe(185700);
+    expect(midDec.breakdown[0].amount + midDec.breakdown[1].amount).toBe(midDec.totalDebitHold);
+
+    // On 2026-12-29 (after Dec 27 rent posted and Dec 28 SMBC settled):
+    // - Dec remaining = 0 -> advances to [2027-01, 2027-02]
+    // - Jan: SMBC 1/26 (20,000) + ジム 1/10 (7,700) + 家賃 1/27 (60,000) = 87,700
+    // - Feb: View 2/4 (8,000) + ジム 2/10 (7,700) + 家賃 2/27 (60,000) = 75,700 (includesLater: false)
+    const lateDec = computeDebitHoldBreakdown(
+      [
+        { dueDate: '2027-01-26', amount: 20000 },
+        { dueDate: '2027-02-04', amount: 8000 },
+      ],
+      subs,
+      new Set(['1:2026-12', '2:2026-12']),
+      '2026-12-29',
+      true
+    );
+    expect(lateDec.advanced).toBe(true);
+    expect(lateDec.breakdown).toEqual([
+      { yearMonth: '2027-01', amount: 87700 },
+      { yearMonth: '2027-02', amount: 75700, includesLater: false },
+    ]);
+    expect(lateDec.totalCardHold).toBe(28000);
+    expect(lateDec.totalCashDebitHold).toBe(135400);
+    expect(lateDec.totalDebitHold).toBe(163400);
+    expect(lateDec.breakdown[0].amount + lateDec.breakdown[1].amount).toBe(lateDec.totalDebitHold);
+
+    // Completely empty (no debits at all) -> stays [2026-12, 2027-01]
+    const empty = computeDebitHoldBreakdown([], [], new Set(), '2026-12-14', false);
+    expect(empty.advanced).toBe(false);
+    expect(empty.breakdown).toEqual([
+      { yearMonth: '2026-12', amount: 0 },
+      { yearMonth: '2027-01', amount: 0, includesLater: false },
+    ]);
+  });
+
+  it('computes year-month shifts and inclusive remaining days across month and year boundaries', () => {
+    expect(shiftYearMonth('2026-12', 1)).toBe('2027-01');
+    expect(shiftYearMonth('2026-12', 2)).toBe('2027-02');
+    expect(shiftYearMonth('2027-01', -1)).toBe('2026-12');
+
+    // Dec 14..Dec 31 (18 days) + Jan 1..Jan 31 (31 days) = 49 days
+    expect(diffDaysInclusive('2026-12-14', '2027-01-31')).toBe(49);
+    // Dec 25..Dec 31 (7 days) + Jan (31) + Feb 2027 (28) = 66 days
+    expect(diffDaysInclusive('2026-12-25', '2027-02-28')).toBe(66);
+  });
+
+  it('checks cash sufficiency up to the next 23rd payday including card and cash-source debits only', () => {
+    const subs = [
+      {
+        id: 1,
+        name: '家賃',
+        amount: 50000,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 27,
+        source: 'cash' as const,
+        active: true,
+        startYearMonth: '2026-01',
+      },
+      {
+        id: 2,
+        name: 'スマホ',
+        amount: 3000,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 15,
+        source: 'cash' as const,
+        active: true,
+        startYearMonth: '2026-01',
+      },
+      {
+        id: 3,
+        name: 'PayPay定額',
+        amount: 2000,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 10,
+        source: 'paypay' as const,
+        active: true,
+        startYearMonth: '2026-01',
+      },
+      {
+        id: 4,
+        name: 'Suica定額',
+        amount: 1000,
+        cycle: 'monthly' as const,
+        billingMonth: null,
+        billingDay: 12,
+        source: 'suica' as const,
+        active: true,
+        startYearMonth: '2026-01',
+      },
+    ];
+    const cardDebits = [
+      { dueDate: '2026-12-28', amount: 30000 }, // SMBC Dec
+      { dueDate: '2027-01-04', amount: 5000 }, // View Jan
+      { dueDate: '2027-01-12', amount: 10000 }, // JCB Jan
+      { dueDate: '2027-01-26', amount: 20000 }, // SMBC Jan (>= 2027-01-23, excluded)
+    ];
+
+    // After the 23rd (2026-12-25) -> nextPaydayDate = 2027-01-23
+    // Included: 2026-12-28 (30000) + 2027-01-04 (5000) + 2027-01-12 (10000) + 家賃 12/27 (50000) + スマホ 1/15 (3000) = 98000
+    // Excluded: 2027-01-26 (20000), PayPay (2000), Suica (1000)
+    const shortCheck = computeNextPaydayCashCheck(
+      80000,
+      cardDebits,
+      subs,
+      new Set(),
+      '2026-12-25',
+      false
+    );
+    expect(shortCheck).toEqual({
+      nextPaydayDate: '2027-01-23',
+      scheduledDebitTotal: 98000,
+      cashBalance: 80000,
+      isSufficient: false,
+      shortfall: 18000,
+    });
+
+    const okCheck = computeNextPaydayCashCheck(
+      98000,
+      cardDebits,
+      subs,
+      new Set(),
+      '2026-12-25',
+      false
+    );
+    expect(okCheck).toEqual({
+      nextPaydayDate: '2027-01-23',
+      scheduledDebitTotal: 98000,
+      cashBalance: 98000,
+      isSufficient: true,
+      shortfall: 0,
+    });
+
+    // Before the 23rd (2026-12-10), salary not completed -> nextPaydayDate = 2026-12-23
+    // Only debits < 2026-12-23 count: スマホ 12/15 (3000)
+    const beforePayday = computeNextPaydayCashCheck(
+      10000,
+      cardDebits,
+      subs,
+      new Set(),
+      '2026-12-10',
+      false
+    );
+    expect(beforePayday).toEqual({
+      nextPaydayDate: '2026-12-23',
+      scheduledDebitTotal: 3000,
+      cashBalance: 10000,
+      isSufficient: true,
+      shortfall: 0,
+    });
+
+    // Before the 23rd (2026-12-20), early-confirmed salary -> nextPaydayDate = 2027-01-23
+    // Included: 2026-12-28 (30000) + 2027-01-04 (5000) + 2027-01-12 (10000) + 家賃 12/27 (50000) + スマホ 1/15 (3000) = 98000
+    // (12/15 スマホ already posted -> in postedSubRuns)
+    const earlySalary = computeNextPaydayCashCheck(
+      100000,
+      cardDebits,
+      subs,
+      new Set(['2:2026-12']),
+      '2026-12-20',
+      true
+    );
+    expect(earlySalary).toEqual({
+      nextPaydayDate: '2027-01-23',
+      scheduledDebitTotal: 98000,
+      cashBalance: 100000,
+      isSufficient: true,
+      shortfall: 0,
+    });
   });
 });
