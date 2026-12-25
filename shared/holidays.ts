@@ -1,4 +1,21 @@
-import { CARD_DEFINITIONS, type CardSource } from './types.js';
+import {
+  CARD_DEFINITIONS,
+  type CardSchedule,
+  type CardSchedules,
+  type CardSource,
+} from './types.js';
+
+function resolveCardSchedule(
+  card: CardSource,
+  schedules?: Partial<CardSchedules>
+): CardSchedule {
+  const def = CARD_DEFINITIONS[card];
+  const custom = schedules?.[card];
+  return {
+    closingDay: custom?.closingDay ?? def.closingDay,
+    paymentDay: custom?.paymentDay ?? def.paymentDay,
+  };
+}
 
 /**
  * Format Date parts (year, month 1-12, day 1-31) to YYYY-MM-DD.
@@ -168,11 +185,12 @@ export function adjustToNextBusinessDay(dateStr: string): string {
 export function getCardPaymentDateForMonth(
   card: CardSource,
   year: number,
-  month: number
+  month: number,
+  schedules?: Partial<CardSchedules>
 ): string {
-  const def = CARD_DEFINITIONS[card];
+  const { paymentDay } = resolveCardSchedule(card, schedules);
   const days = getDaysInMonth(year, month);
-  const clampedDay = Math.min(def.paymentDay, days);
+  const clampedDay = Math.min(paymentDay, days);
   const nominal = formatDateParts(year, month, clampedDay);
   return adjustToNextBusinessDay(nominal);
 }
@@ -185,27 +203,35 @@ export function getCardPaymentDateForMonth(
  * - JCB (15日締め / 翌月10日払い): day <= 15 -> next month 10th; day > 15 -> +2 months 10th
  * - View (5日締め / 翌月4日払い): day <= 5 -> next month 4th; day > 5 -> +2 months 4th
  */
-export function calculateCardDueDate(card: CardSource, expenseDate: string): string {
-  const def = CARD_DEFINITIONS[card];
+export function calculateCardDueDate(
+  card: CardSource,
+  expenseDate: string,
+  schedules?: Partial<CardSchedules>
+): string {
+  const schedule = resolveCardSchedule(card, schedules);
   const { year, month, day } = parseDateParts(expenseDate);
-  const closingDay = Math.min(def.closingDay, getDaysInMonth(year, month));
+  const closingDay = Math.min(schedule.closingDay, getDaysInMonth(year, month));
   const monthsToAdd = day <= closingDay ? 1 : 2;
 
   const totalMonths = year * 12 + (month - 1) + monthsToAdd;
   const targetYear = Math.floor(totalMonths / 12);
   const targetMonth = (totalMonths % 12) + 1;
-  return getCardPaymentDateForMonth(card, targetYear, targetMonth);
+  return getCardPaymentDateForMonth(card, targetYear, targetMonth, schedules);
 }
 
 /**
  * Get the next month's bank withdrawal date for a card given a billing year-month (YYYY-MM).
  * Used for subscriptions: "カードの場合は登録月の次の支払日で精算".
  */
-export function getSubscriptionCardDueDate(card: CardSource, billingYearMonth: string): string {
+export function getSubscriptionCardDueDate(
+  card: CardSource,
+  billingYearMonth: string,
+  schedules?: Partial<CardSchedules>
+): string {
   const [year, month] = billingYearMonth.split('-').map(Number);
   const nextYear = month === 12 ? year + 1 : year;
   const nextMonth = month === 12 ? 1 : month + 1;
-  return getCardPaymentDateForMonth(card, nextYear, nextMonth);
+  return getCardPaymentDateForMonth(card, nextYear, nextMonth, schedules);
 }
 
 /**
@@ -225,15 +251,19 @@ export function getSubscriptionCashDebitDate(
 /**
  * Get the next upcoming payment date (>= fromDate) for a card.
  */
-export function getNextCardPaymentDate(card: CardSource, fromDate: string): string {
+export function getNextCardPaymentDate(
+  card: CardSource,
+  fromDate: string,
+  schedules?: Partial<CardSchedules>
+): string {
   const { year, month } = parseDateParts(fromDate);
-  const thisMonthDue = getCardPaymentDateForMonth(card, year, month);
+  const thisMonthDue = getCardPaymentDateForMonth(card, year, month, schedules);
   if (thisMonthDue >= fromDate) {
     return thisMonthDue;
   }
   const nextMonthYear = month === 12 ? year + 1 : year;
   const nextMonth = month === 12 ? 1 : month + 1;
-  return getCardPaymentDateForMonth(card, nextMonthYear, nextMonth);
+  return getCardPaymentDateForMonth(card, nextMonthYear, nextMonth, schedules);
 }
 
 /**

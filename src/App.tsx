@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { CardHoldSummary, DashboardSummary, QuickPreset } from '../shared/types';
 import { api } from './lib/api';
+import { prefetchAllTabs } from './lib/dataCache';
 import { DashboardTab } from './components/DashboardTab';
 import { HistoryTab } from './components/HistoryTab';
 import { SalaryTab } from './components/SalaryTab';
@@ -37,8 +38,10 @@ export const App: React.FC = () => {
   // Pull-to-refresh state
   const [pullDistance, setPullDistance] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+  const touchStartXRef = useRef<number | null>(null);
   const touchStartYRef = useRef<number | null>(null);
   const pullingRef = useRef(false);
+  const lastLoadedRef = useRef<{ year: number; key: number } | null>(null);
 
   // Modals
   const [entryOpen, setEntryOpen] = useState(false);
@@ -46,12 +49,13 @@ export const App: React.FC = () => {
   const [editTarget, setEditTarget] = useState<EntryEditTarget>(null);
   const [settleTarget, setSettleTarget] = useState<CardHoldSummary | null>(null);
 
-  const loadAll = useCallback(async (year: number) => {
+  const loadAll = useCallback(async (year: number, epoch: number) => {
     try {
       const [dash, presetRes] = await Promise.all([api.getDashboard(year), api.getPresets()]);
       setDashboard(dash);
       setPresets(presetRes.presets);
       setError(null);
+      void prefetchAllTabs(dash.today.slice(0, 7), epoch);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'サーバーに接続できません');
     } finally {
@@ -60,30 +64,54 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    loadAll(selectedYear);
+    if (
+      lastLoadedRef.current?.year === selectedYear &&
+      lastLoadedRef.current?.key === refreshKey
+    ) {
+      return;
+    }
+    lastLoadedRef.current = { year: selectedYear, key: refreshKey };
+    loadAll(selectedYear, refreshKey);
   }, [selectedYear, refreshKey, loadAll]);
 
   const triggerRefresh = () => setRefreshKey((k) => k + 1);
 
+  const handleSelectTab = (tab: TabId) => {
+    if (activeTab === tab) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    setSalaryTarget(null);
+    setActiveTab(tab);
+  };
+
   const handleTouchStart = (e: React.TouchEvent) => {
     if (entryOpen || settleTarget || refreshing) return;
     if (window.scrollY <= 0 && e.touches.length === 1) {
+      touchStartXRef.current = e.touches[0].clientX;
       touchStartYRef.current = e.touches[0].clientY;
       pullingRef.current = true;
     } else {
+      touchStartXRef.current = null;
       touchStartYRef.current = null;
       pullingRef.current = false;
     }
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
-    if (!pullingRef.current || touchStartYRef.current === null || refreshing) return;
+    if (!pullingRef.current || touchStartYRef.current === null || touchStartXRef.current === null || refreshing) return;
     if (window.scrollY > 0) {
       pullingRef.current = false;
       setPullDistance(0);
       return;
     }
+    const deltaX = e.touches[0].clientX - touchStartXRef.current;
     const deltaY = e.touches[0].clientY - touchStartYRef.current;
+    if (Math.abs(deltaX) > Math.abs(deltaY) && Math.abs(deltaX) > 6) {
+      pullingRef.current = false;
+      setPullDistance(0);
+      return;
+    }
     if (deltaY > 6) {
       const damped = Math.min(MAX_PULL, (deltaY - 6) * 0.45);
       setPullDistance(damped);
@@ -95,14 +123,17 @@ export const App: React.FC = () => {
   const handleTouchEnd = async () => {
     if (!pullingRef.current) return;
     pullingRef.current = false;
+    touchStartXRef.current = null;
     touchStartYRef.current = null;
 
     if (pullDistance >= PULL_THRESHOLD && !refreshing) {
+      const nextKey = refreshKey + 1;
       setRefreshing(true);
       setPullDistance(48);
-      setRefreshKey((k) => k + 1);
+      lastLoadedRef.current = { year: selectedYear, key: nextKey };
+      setRefreshKey(nextKey);
       await Promise.all([
-        loadAll(selectedYear),
+        loadAll(selectedYear, nextKey),
         new Promise((resolve) => setTimeout(resolve, 350)),
       ]);
       setRefreshing(false);
@@ -125,7 +156,7 @@ export const App: React.FC = () => {
 
   return (
     <div
-      className="min-h-dvh bg-[#f6f7f9] text-neutral-900 pb-28 safe-top"
+      className="min-h-dvh bg-[#F2F2F7] text-[#1C1C1E] pb-28 safe-top"
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
@@ -141,7 +172,7 @@ export const App: React.FC = () => {
         aria-hidden={pullDistance === 0}
       >
         <div
-          className="w-8 h-8 rounded-full bg-white border border-neutral-200 shadow-xs flex items-center justify-center text-neutral-700"
+          className="w-8 h-8 rounded-full bg-white shadow-sm ring-1 ring-black/[0.06] flex items-center justify-center text-[#1C1C1E]"
           style={{
             opacity: refreshing ? 1 : indicatorProgress,
             transform: `scale(${refreshing ? 1 : 0.65 + 0.35 * indicatorProgress})`,
@@ -194,20 +225,22 @@ export const App: React.FC = () => {
               <HistoryTab
                 today={dashboard.today}
                 refreshKey={refreshKey}
+                cardSchedules={dashboard.settings.cardSchedules}
+                swipeEnabled={!entryOpen && !settleTarget}
                 onEdit={openEdit}
                 onChanged={triggerRefresh}
               />
             )}
             {activeTab === 'recurring' && (
               <div className="space-y-4">
-                <div className="grid grid-cols-2 bg-neutral-200/70 p-1 rounded-xl">
+                <div className="grid grid-cols-2 ios-segmented">
                   <button
                     type="button"
                     onClick={() => setRecurringSubTab('salary')}
-                    className={`py-2 rounded-lg text-xs font-semibold transition ${
+                    className={`py-2 rounded-[9px] text-xs font-semibold transition ${
                       recurringSubTab === 'salary'
-                        ? 'bg-white text-neutral-900 shadow-xs'
-                        : 'text-neutral-600 hover:text-neutral-900'
+                        ? 'ios-segmented-active'
+                        : 'text-[#636366] active:opacity-70'
                     }`}
                   >
                     給料見込
@@ -215,10 +248,10 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setRecurringSubTab('subscriptions')}
-                    className={`py-2 rounded-lg text-xs font-semibold transition ${
+                    className={`py-2 rounded-[9px] text-xs font-semibold transition ${
                       recurringSubTab === 'subscriptions'
-                        ? 'bg-white text-neutral-900 shadow-xs'
-                        : 'text-neutral-600 hover:text-neutral-900'
+                        ? 'ios-segmented-active'
+                        : 'text-[#636366] active:opacity-70'
                     }`}
                   >
                     定額支払
@@ -231,12 +264,14 @@ export const App: React.FC = () => {
                     initialYearMonth={salaryTarget?.yearMonth}
                     targetSeq={salaryTarget?.seq}
                     refreshKey={refreshKey}
+                    swipeEnabled={!entryOpen && !settleTarget}
                     onChanged={triggerRefresh}
                   />
                 ) : (
                   <SubscriptionsTab
                     today={dashboard.today}
                     defaultExpenseSource={dashboard.settings.defaultExpenseSource}
+                    cardSchedules={dashboard.settings.cardSchedules}
                     refreshKey={refreshKey}
                     onChanged={triggerRefresh}
                   />
@@ -247,6 +282,7 @@ export const App: React.FC = () => {
               <SettingsTab
                 dashboard={dashboard}
                 presets={presets}
+                refreshKey={refreshKey}
                 onChanged={triggerRefresh}
               />
             )}
@@ -255,13 +291,16 @@ export const App: React.FC = () => {
       </main>
 
       {/* Clean White Bottom Navigation Bar */}
-      <nav className="fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-neutral-200 safe-bottom transform-gpu">
+      <nav
+        data-no-month-swipe="true"
+        className="fixed bottom-0 inset-x-0 z-40 bg-white/85 backdrop-blur-xl border-t border-black/[0.07] safe-bottom transform-gpu"
+      >
         <div className="max-w-xl mx-auto px-2 h-15 grid grid-cols-5 items-center">
           <button
             type="button"
-            onClick={() => setActiveTab('dashboard')}
-            className={`flex flex-col items-center justify-center gap-0.5 py-1.5 transition ${
-              activeTab === 'dashboard' ? 'text-neutral-900' : 'text-neutral-400 hover:text-neutral-700'
+            onClick={() => handleSelectTab('dashboard')}
+            className={`flex flex-col items-center justify-center gap-0.5 py-1.5 active:opacity-60 transition ${
+              activeTab === 'dashboard' ? 'text-[#1C1C1E]' : 'text-[#8E8E93]'
             }`}
           >
             <LayoutDashboard className="w-5 h-5" />
@@ -270,9 +309,9 @@ export const App: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setActiveTab('history')}
-            className={`flex flex-col items-center justify-center gap-0.5 py-1.5 transition ${
-              activeTab === 'history' ? 'text-neutral-900' : 'text-neutral-400 hover:text-neutral-700'
+            onClick={() => handleSelectTab('history')}
+            className={`flex flex-col items-center justify-center gap-0.5 py-1.5 active:opacity-60 transition ${
+              activeTab === 'history' ? 'text-[#1C1C1E]' : 'text-[#8E8E93]'
             }`}
           >
             <CalendarDays className="w-5 h-5" />
@@ -284,18 +323,18 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => openQuickNew('expense')}
-              className="w-12 h-12 rounded-full bg-neutral-900 hover:bg-neutral-800 text-white shadow-sm flex items-center justify-center active:scale-95 transition"
+              className="w-11 h-11 rounded-full bg-[#1C1C1E] hover:bg-neutral-800 text-white shadow-[0_2px_8px_rgba(0,0,0,0.18)] flex items-center justify-center active:scale-95 transition"
               aria-label="収支を記録"
             >
-              <Plus className="w-6 h-6 stroke-[2.4]" />
+              <Plus className="w-5 h-5 stroke-[2.4]" />
             </button>
           </div>
 
           <button
             type="button"
-            onClick={() => setActiveTab('recurring')}
-            className={`relative flex flex-col items-center justify-center gap-0.5 py-1.5 transition ${
-              activeTab === 'recurring' ? 'text-neutral-900' : 'text-neutral-400 hover:text-neutral-700'
+            onClick={() => handleSelectTab('recurring')}
+            className={`relative flex flex-col items-center justify-center gap-0.5 py-1.5 active:opacity-60 transition ${
+              activeTab === 'recurring' ? 'text-[#1C1C1E]' : 'text-[#8E8E93]'
             }`}
           >
             <div className="relative">
@@ -311,9 +350,9 @@ export const App: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setActiveTab('settings')}
-            className={`flex flex-col items-center justify-center gap-0.5 py-1.5 transition ${
-              activeTab === 'settings' ? 'text-neutral-900' : 'text-neutral-400 hover:text-neutral-700'
+            onClick={() => handleSelectTab('settings')}
+            className={`flex flex-col items-center justify-center gap-0.5 py-1.5 active:opacity-60 transition ${
+              activeTab === 'settings' ? 'text-[#1C1C1E]' : 'text-[#8E8E93]'
             }`}
           >
             <SlidersHorizontal className="w-5 h-5" />
@@ -333,6 +372,7 @@ export const App: React.FC = () => {
           onSaved={triggerRefresh}
           today={dashboard.today}
           defaultExpenseSource={dashboard.settings.defaultExpenseSource}
+          cardSchedules={dashboard.settings.cardSchedules}
           presets={presets}
           unconfirmedPlannedSalaries={dashboard.unconfirmedPlannedSalaries}
           initialTab={entryInitialTab}

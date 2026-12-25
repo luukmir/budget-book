@@ -1,40 +1,34 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Calendar, ChevronDown, Plus, Save, Trash2 } from 'lucide-react';
 import {
-  ArrowLeftRight,
-  CreditCard,
-  Download,
-  Plus,
-  Save,
-  Scale,
-  Settings2,
-  Sparkles,
-  Trash2,
-} from 'lucide-react';
-import {
+  CARD_DEFINITIONS,
+  CARD_SOURCES,
   EXPENSE_SOURCES,
   FUNDING_SOURCE_LABELS,
   isCardSource,
   SOURCE_LABELS,
   WALLET_LABELS,
   WALLET_SOURCES,
-  type BalanceAdjustment,
-  type CardSettlement,
+  type CardSchedules,
+  type CardSource,
   type DashboardSummary,
   type ExpenseSource,
   type QuickPreset,
   type TransferFundingSource,
   type TransferTargetWallet,
   type WalletSource,
-  type WalletTransfer,
 } from '../../shared/types';
 import { calculateCardDueDate } from '../../shared/holidays';
 import { api } from '../lib/api';
+import { ensureSettingsLogs, useDataCache } from '../lib/dataCache';
 import { formatDateShort, formatYen } from '../lib/format';
 import { InfoButton } from './InfoButton';
+import { IosSwitch } from './IosSwitch';
 
 interface SettingsTabProps {
   dashboard: DashboardSummary;
   presets: QuickPreset[];
+  refreshKey: number;
   onChanged: () => void;
 }
 
@@ -44,15 +38,10 @@ const WALLET_DOT: Record<WalletSource, string> = {
   suica: 'bg-lime-600',
 };
 
-const WALLET_BADGE: Record<WalletSource, string> = {
-  cash: 'bg-neutral-100 text-neutral-700 border-neutral-200',
-  paypay: 'bg-rose-50 text-rose-700 border-rose-200',
-  suica: 'bg-lime-50 text-lime-800 border-lime-200',
-};
-
 export const SettingsTab: React.FC<SettingsTabProps> = ({
   dashboard,
   presets,
+  refreshKey,
   onChanged,
 }) => {
   // 1. PayPay / Suica deposit (top of Settings tab)
@@ -60,7 +49,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [fundingSource, setFundingSource] = useState<TransferFundingSource>('cash');
   const [transferAmountStr, setTransferAmountStr] = useState('');
   const [transferDate, setTransferDate] = useState(dashboard.today);
-  const [transferDueDate, setTransferDueDate] = useState('');
   const [transferMemo, setTransferMemo] = useState('');
   const [submittingTransfer, setSubmittingTransfer] = useState(false);
 
@@ -71,19 +59,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [reconciling, setReconciling] = useState(false);
 
   // 3. Basic settings
-  const [initialCashStr, setInitialCashStr] = useState(
-    String(dashboard.settings.initialCashPool)
-  );
-  const [initialPaypayStr, setInitialPaypayStr] = useState(
-    String(dashboard.settings.initialPaypayBalance)
-  );
-  const [initialSuicaStr, setInitialSuicaStr] = useState(
-    String(dashboard.settings.initialSuicaBalance)
-  );
   const [safetyBufferStr, setSafetyBufferStr] = useState(
     String(dashboard.settings.safetyBuffer)
   );
   const [autoSettle, setAutoSettle] = useState(dashboard.settings.autoSettleCards);
+  const [cardSchedules, setCardSchedules] = useState<CardSchedules>(
+    dashboard.settings.cardSchedules
+  );
   const [savingSettings, setSavingSettings] = useState(false);
 
   // 4. Quick presets
@@ -93,9 +75,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [presetSource, setPresetSource] = useState<string>('smbc');
 
   // 5. Logs
-  const [transfers, setTransfers] = useState<WalletTransfer[]>([]);
-  const [settlements, setSettlements] = useState<CardSettlement[]>([]);
-  const [adjustments, setAdjustments] = useState<BalanceAdjustment[]>([]);
+  const { settlements: cachedSettlements, adjustments: cachedAdjustments } = useDataCache();
+  const settlements = cachedSettlements ?? [];
+  const adjustments = cachedAdjustments ?? [];
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -105,26 +87,20 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     suica: dashboard.suicaBalance,
   };
 
-  const loadLogs = async () => {
-    const [tRes, sRes, aRes] = await Promise.all([
-      api.getTransfers(),
-      api.getSettlements(),
-      api.getAdjustments(),
-    ]);
-    setTransfers(tRes.transfers);
-    setSettlements(sRes.settlements);
-    setAdjustments(aRes.adjustments);
-  };
+  const loadLogs = (force = false) => ensureSettingsLogs(refreshKey, force);
 
   useEffect(() => {
     setActualBalanceStr(String(walletBalanceMap[reconcileWallet]));
-    setInitialCashStr(String(dashboard.settings.initialCashPool));
-    setInitialPaypayStr(String(dashboard.settings.initialPaypayBalance));
-    setInitialSuicaStr(String(dashboard.settings.initialSuicaBalance));
     setSafetyBufferStr(String(dashboard.settings.safetyBuffer));
     setAutoSettle(dashboard.settings.autoSettleCards);
-    loadLogs().catch(console.error);
-  }, [dashboard, reconcileWallet]);
+    setCardSchedules(dashboard.settings.cardSchedules);
+    loadLogs(false).catch(console.error);
+  }, [dashboard, refreshKey]);
+
+  const handleSelectReconcileWallet = (w: WalletSource) => {
+    setReconcileWallet(w);
+    setActualBalanceStr(String(walletBalanceMap[w]));
+  };
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -135,7 +111,6 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const handleSelectTargetWallet = (wallet: TransferTargetWallet) => {
     setTargetWallet(wallet);
     setFundingSource(wallet === 'paypay' ? 'cash' : 'view');
-    setTransferDueDate('');
   };
 
   const parsedTransferAmount = useMemo(() => {
@@ -145,25 +120,25 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
   const autoTransferDueDate = useMemo(() => {
     if (!isCardSource(fundingSource)) return null;
-    return calculateCardDueDate(fundingSource, transferDate || dashboard.today);
-  }, [fundingSource, transferDate, dashboard.today]);
-
-  const effectiveTransferDueDate = transferDueDate || autoTransferDueDate;
+    return calculateCardDueDate(
+      fundingSource,
+      transferDate || dashboard.today,
+      dashboard.settings.cardSchedules
+    );
+  }, [fundingSource, transferDate, dashboard.today, dashboard.settings.cardSchedules]);
 
   const fundingOptions: Array<{
     id: TransferFundingSource;
     label: string;
-    sub: string;
   }> =
     targetWallet === 'paypay'
       ? [
-          { id: 'cash', label: '現金残高から移動', sub: '口座・手元からチャージ（標準）' },
-          { id: 'direct', label: '残高のみ増加', sub: '移動なし（受取・ポイント等）' },
+          { id: 'cash', label: '現金からチャージ' },
+          { id: 'direct', label: '残高のみ追加' },
         ]
       : [
-          { id: 'view', label: 'ビューカードから移動', sub: 'ビューカード引落に計上（標準）' },
-          { id: 'cash', label: '現金残高から移動', sub: '現金・口座からチャージ' },
-          { id: 'direct', label: '残高のみ増加', sub: '移動なし（ポイント等）' },
+          { id: 'view', label: 'ビューカードからチャージ' },
+          { id: 'direct', label: '残高のみ追加' },
         ];
 
   const handleCreateTransfer = async (e: React.FormEvent) => {
@@ -180,7 +155,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         fundingSource,
         amount: parsedTransferAmount,
         date: transferDate || dashboard.today,
-        dueDate: isCardSource(fundingSource) ? effectiveTransferDueDate : null,
+        dueDate: isCardSource(fundingSource) ? autoTransferDueDate : null,
         memo: transferMemo.trim() || null,
       });
       const label = WALLET_LABELS[targetWallet];
@@ -190,9 +165,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           : `${FUNDING_SOURCE_LABELS[fundingSource]} → ${label} へ ${formatYen(parsedTransferAmount)} を入金しました`;
       setTransferAmountStr('');
       setTransferMemo('');
-      setTransferDueDate('');
       showToast(msg);
-      await loadLogs();
+      await loadLogs(true);
       onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : '入金の記録に失敗しました');
@@ -224,7 +198,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           ? `${WALLET_LABELS[reconcileWallet]}の残高はすでに一致しています`
           : `${WALLET_LABELS[reconcileWallet]}の残高を合わせました（調整額 ${formatYen(res.delta, true)}）`
       );
-      await loadLogs();
+      await loadLogs(true);
       onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : '残高合わせに失敗しました');
@@ -233,17 +207,29 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     }
   };
 
+  const updateCardSchedule = (
+    card: CardSource,
+    field: 'closingDay' | 'paymentDay',
+    value: number
+  ) => {
+    setCardSchedules((prev) => ({
+      ...prev,
+      [card]: {
+        ...prev[card],
+        [field]: value,
+      },
+    }));
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingSettings(true);
     setError(null);
     try {
       await api.updateSettings({
-        initialCashPool: Number(initialCashStr) || 0,
-        initialPaypayBalance: Number(initialPaypayStr) || 0,
-        initialSuicaBalance: Number(initialSuicaStr) || 0,
         safetyBuffer: Math.max(0, Number(safetyBufferStr) || 0),
         autoSettleCards: autoSettle,
+        cardSchedules,
       });
       showToast('設定を保存しました');
       onChanged();
@@ -278,55 +264,41 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     onChanged();
   };
 
-  const handleDeleteTransfer = async (t: WalletTransfer) => {
-    const label =
-      t.fundingSource === 'direct'
-        ? `${WALLET_LABELS[t.targetWallet]} への直接加算 (${formatYen(t.amount)})`
-        : `${FUNDING_SOURCE_LABELS[t.fundingSource]} → ${WALLET_LABELS[t.targetWallet]} (${formatYen(t.amount)})`;
-    if (!window.confirm(`${label} の記録を取り消しますか？`)) {
-      return;
-    }
-    await api.deleteTransfer(t.id);
-    await loadLogs();
-    onChanged();
-  };
-
   const handleDeleteSettlement = async (id: number) => {
     if (!window.confirm('この精算記録を取り消しますか？（現金残高とカード拘束金が元に戻ります）')) {
       return;
     }
     await api.deleteSettlement(id);
-    await loadLogs();
+    await loadLogs(true);
     onChanged();
   };
 
   const handleDeleteAdjustment = async (id: number) => {
     if (!window.confirm('この残高調整を取り消しますか？')) return;
     await api.deleteAdjustment(id);
-    await loadLogs();
+    await loadLogs(true);
     onChanged();
   };
 
   return (
     <div className="space-y-4 pb-4">
       {toast && (
-        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium">
+        <div className="p-3 rounded-[14px] bg-emerald-500/10 text-emerald-800 text-xs font-medium">
           {toast}
         </div>
       )}
       {error && (
-        <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-medium">
+        <div className="p-3 rounded-[14px] bg-red-500/10 text-red-700 text-xs font-medium">
           {error}
         </div>
       )}
 
       {/* 1. PayPay & Suica Charge / Deposit (Top of Settings) */}
-      <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3.5">
-        <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
-          <ArrowLeftRight className="w-4 h-4 text-neutral-600" />
-          <span>PayPay・Suica 入金（チャージ）</span>
+      <section className="ios-card p-4 space-y-3.5">
+        <h2 className="text-sm font-bold text-[#1C1C1E] flex items-center gap-1.5">
+          <span>電子マネーチャージ</span>
           <InfoButton
-            title="PayPay・Suica 入金（チャージ）"
+            title="電子マネーチャージ"
             content="口座やビューカードからの残高移動、または割り勘受取・ポイントなどの単純な残高追加を記録できます。"
           />
         </h2>
@@ -334,12 +306,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         {/* Current 3-Wallet Balances Strip */}
         <div className="grid grid-cols-3 gap-2">
           {WALLET_SOURCES.map((w) => (
-            <div key={w} className="rounded-xl bg-[#f6f7f9] px-2.5 py-2">
-              <div className="flex items-center gap-1 text-[10px] text-neutral-500">
+            <div key={w} className="ios-inset px-2.5 py-2">
+              <div className="flex items-center gap-1 text-[10px] text-[#8E8E93]">
                 <span className={`w-1.5 h-1.5 rounded-full ${WALLET_DOT[w]}`} />
                 {WALLET_LABELS[w]}
               </div>
-              <div className="text-xs font-bold tabular-nums text-neutral-900 mt-0.5">
+              <div className="text-xs font-bold tabular-nums text-[#1C1C1E] mt-0.5">
                 {formatYen(walletBalanceMap[w])}
               </div>
             </div>
@@ -349,15 +321,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         <form onSubmit={handleCreateTransfer} className="space-y-3">
           {/* Target Wallet Selector */}
           <div>
-            <label className="block text-xs text-neutral-500 mb-1.5">入金先</label>
+            <label className="block text-xs text-[#8E8E93] mb-1.5">入金先</label>
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => handleSelectTargetWallet('paypay')}
-                className={`py-2.5 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+                className={`py-2.5 px-3 rounded-[12px] border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
                   targetWallet === 'paypay'
                     ? 'bg-rose-50 text-rose-700 border-rose-400'
-                    : 'bg-white border-neutral-200 text-neutral-600 hover:border-neutral-300'
+                    : 'bg-[#F2F2F7]/75 border-transparent text-[#636366]'
                 }`}
               >
                 <span className="w-2 h-2 rounded-full bg-rose-500" />
@@ -366,10 +338,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <button
                 type="button"
                 onClick={() => handleSelectTargetWallet('suica')}
-                className={`py-2.5 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+                className={`py-2.5 px-3 rounded-[12px] border text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
                   targetWallet === 'suica'
                     ? 'bg-lime-50 text-lime-800 border-lime-500'
-                    : 'bg-white border-neutral-200 text-neutral-600 hover:border-neutral-300'
+                    : 'bg-[#F2F2F7]/75 border-transparent text-[#636366]'
                 }`}
               >
                 <span className="w-2 h-2 rounded-full bg-lime-600" />
@@ -380,57 +352,71 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           {/* Funding Source Selector */}
           <div>
-            <label className="block text-xs text-neutral-500 mb-1.5">入金元・方法</label>
-            <div key={targetWallet} className="grid grid-cols-1 gap-2">
+            <label className="block text-xs text-[#8E8E93] mb-1.5">入金元</label>
+            <div key={targetWallet} className="grid grid-cols-2 gap-2">
               {fundingOptions.map((opt) => {
                 const active = fundingSource === opt.id;
                 return (
                   <button
                     key={`${targetWallet}-${opt.id}`}
                     type="button"
-                    onClick={() => {
-                      setFundingSource(opt.id);
-                      setTransferDueDate('');
-                    }}
-                    className={`rounded-xl border px-3 py-2 text-left ${
+                    onClick={() => setFundingSource(opt.id)}
+                    className={`rounded-[12px] px-2 py-2.5 text-center text-xs font-semibold whitespace-nowrap transition ${
                       active
-                        ? 'bg-neutral-900 border-neutral-900 text-white'
-                        : 'bg-[#f6f7f9] border-neutral-200 text-neutral-800 hover:border-neutral-300'
+                        ? 'bg-[#1C1C1E] text-white'
+                        : 'ios-inset text-[#1C1C1E] active:bg-black/[0.07]'
                     }`}
                   >
-                    <div className="text-xs font-semibold">{opt.label}</div>
-                    <div
-                      className={`text-[10px] mt-0.5 ${
-                        active ? 'text-neutral-300' : 'text-neutral-500'
-                      }`}
-                    >
-                      {opt.sub}
-                    </div>
+                    {opt.label}
                   </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Amount Input + Quick Pills */}
+          {/* Date (top-left minimal picker) + Amount Input + Quick Pills */}
           <div>
-            <label className="block text-xs text-neutral-500 mb-1">金額（円）</label>
-            <div className="flex items-center bg-[#f6f7f9] border border-neutral-200 focus-within:border-neutral-900 focus-within:bg-white rounded-xl px-3.5 py-2.5 transition">
-              <span className="text-lg font-bold text-neutral-400 mr-1.5">¥</span>
+            <div className="flex items-center mb-1.5">
+              <label className="relative inline-flex items-center gap-1.5 py-0.5 text-xs text-neutral-600 hover:text-neutral-900 cursor-pointer select-none overflow-hidden">
+                <Calendar className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+                <span className="font-medium tabular-nums">{formatDateShort(transferDate)}</span>
+                <ChevronDown className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+                <input
+                  type="date"
+                  value={transferDate}
+                  onChange={(e) => {
+                    if (e.target.value) setTransferDate(e.target.value);
+                  }}
+                  onClick={(e) => {
+                    try {
+                      (e.currentTarget as HTMLInputElement & { showPicker?: () => void }).showPicker?.();
+                    } catch {
+                      // iOS Safari opens date picker natively
+                    }
+                  }}
+                  aria-label="日付を選択"
+                  style={{ minHeight: 0 }}
+                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                />
+              </label>
+            </div>
+            <div className="flex items-center bg-[#F2F2F7]/85 border border-transparent focus-within:border-[#1C1C1E] focus-within:bg-white rounded-[12px] px-3.5 py-2.5 transition">
+              <span className="text-lg font-bold text-[#AEAEB2] mr-1.5">¥</span>
               <input
                 type="text"
                 inputMode="numeric"
                 pattern="[0-9]*"
+                enterKeyHint="done"
                 value={transferAmountStr}
                 onChange={(e) => setTransferAmountStr(e.target.value.replace(/[^\d]/g, ''))}
                 placeholder="0"
-                className="w-full bg-transparent text-xl font-bold tabular-nums text-neutral-900 outline-none placeholder:text-neutral-300"
+                className="w-full bg-transparent text-xl font-bold tabular-nums text-[#1C1C1E] outline-none placeholder:text-[#C7C7CC]"
               />
               {transferAmountStr && (
                 <button
                   type="button"
                   onClick={() => setTransferAmountStr('')}
-                  className="text-[11px] px-2 py-0.5 rounded bg-neutral-200 text-neutral-600 hover:text-neutral-900"
+                  className="text-[11px] px-2.5 py-1 rounded-full bg-black/[0.06] text-[#636366] shrink-0"
                 >
                   クリア
                 </button>
@@ -442,7 +428,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   key={v}
                   type="button"
                   onClick={() => setTransferAmountStr(String(parsedTransferAmount + v))}
-                  className="shrink-0 px-2.5 py-1 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-xs text-neutral-700 tabular-nums"
+                  className="shrink-0 px-3 py-1 rounded-full bg-[#F2F2F7] active:bg-black/[0.08] text-xs text-[#3A3A3C] tabular-nums transition"
                 >
                   +{v.toLocaleString()}
                 </button>
@@ -450,82 +436,46 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </div>
           </div>
 
-          {/* Date, Optional Card Due Date, Memo */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <div className="min-w-0">
-              <label className="block text-xs text-neutral-500 mb-1">日付</label>
-              <input
-                type="date"
-                value={transferDate}
-                onChange={(e) => setTransferDate(e.target.value)}
-                className="block w-full min-w-0 max-w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 focus:border-neutral-900 focus:bg-white px-3 py-2 text-xs text-neutral-900 outline-none"
-              />
-            </div>
-            {isCardSource(fundingSource) ? (
-              <div className="min-w-0">
-                <label className="block text-xs text-neutral-500 mb-1">
-                  カード引き落とし日（変更可）
-                </label>
-                <input
-                  type="date"
-                  value={effectiveTransferDueDate ?? ''}
-                  onChange={(e) => setTransferDueDate(e.target.value)}
-                  className="block w-full min-w-0 max-w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 focus:border-neutral-900 focus:bg-white px-3 py-2 text-xs text-neutral-900 outline-none"
-                />
-              </div>
-            ) : (
-              <div className="min-w-0">
-                <label className="block text-xs text-neutral-500 mb-1">メモ（任意）</label>
-                <input
-                  type="text"
-                  value={transferMemo}
-                  onChange={(e) => setTransferMemo(e.target.value)}
-                  placeholder={
-                    fundingSource === 'direct'
-                      ? '例: 割り勘受取、ポイント還元'
-                      : '例: 口座チャージ'
-                  }
-                  className="block w-full min-w-0 rounded-xl bg-[#f6f7f9] border border-neutral-200 focus:border-neutral-900 focus:bg-white px-3 py-2 text-xs text-neutral-900 outline-none"
-                />
-              </div>
-            )}
+          {/* Memo */}
+          <div className="min-w-0">
+            <label className="block text-xs text-[#8E8E93] mb-1">メモ（任意）</label>
+            <input
+              type="text"
+              value={transferMemo}
+              onChange={(e) => setTransferMemo(e.target.value)}
+              placeholder={
+                fundingSource === 'view'
+                  ? '例: モバイルSuica オートチャージ'
+                  : fundingSource === 'direct'
+                    ? '例: 割り勘受取、ポイント還元'
+                    : '例: 口座チャージ'
+              }
+              className="block w-full min-w-0 rounded-[12px] bg-[#F2F2F7]/85 border border-transparent focus:border-[#1C1C1E] focus:bg-white px-3 py-2 text-xs text-[#1C1C1E] placeholder:text-[#AEAEB2] outline-none"
+            />
           </div>
-
-          {isCardSource(fundingSource) && (
-            <div className="min-w-0">
-              <label className="block text-xs text-neutral-500 mb-1">メモ（任意）</label>
-              <input
-                type="text"
-                value={transferMemo}
-                onChange={(e) => setTransferMemo(e.target.value)}
-                placeholder="例: モバイルSuica オートチャージ"
-                className="block w-full min-w-0 rounded-xl bg-[#f6f7f9] border border-neutral-200 focus:border-neutral-900 focus:bg-white px-3 py-2 text-xs text-neutral-900 outline-none"
-              />
-            </div>
-          )}
 
           {/* Cashflow Preview */}
           {parsedTransferAmount > 0 && (
-            <div className="rounded-xl bg-[#f6f7f9] border border-neutral-200/80 px-3 py-2.5 text-[11px] space-y-1 tabular-nums">
+            <div className="ios-inset px-3 py-2.5 text-[11px] space-y-1 tabular-nums">
               {fundingSource === 'cash' && (
-                <div className="flex items-center justify-between text-neutral-600">
+                <div className="flex items-center justify-between text-[#636366]">
                   <span>現金残高（移動元）</span>
-                  <span className="font-semibold text-neutral-900">
+                  <span className="font-semibold text-[#1C1C1E]">
                     {formatYen(dashboard.cashPool)} →{' '}
                     {formatYen(dashboard.cashPool - parsedTransferAmount)}
                   </span>
                 </div>
               )}
-              {isCardSource(fundingSource) && effectiveTransferDueDate && (
+              {isCardSource(fundingSource) && autoTransferDueDate && (
                 <div className="flex items-center justify-between text-purple-800">
                   <span>
                     {FUNDING_SOURCE_LABELS[fundingSource]}（
-                    {formatDateShort(effectiveTransferDueDate)} 引落）
+                    {formatDateShort(autoTransferDueDate)} 引落）
                   </span>
                   <span className="font-semibold">+{formatYen(parsedTransferAmount)}</span>
                 </div>
               )}
-              <div className="flex items-center justify-between text-neutral-600">
+              <div className="flex items-center justify-between text-[#636366]">
                 <span>
                   {WALLET_LABELS[targetWallet]}
                   {fundingSource === 'direct' ? '（直接増加・移動なし）' : '（入金先）'}
@@ -541,7 +491,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <button
             type="submit"
             disabled={submittingTransfer || parsedTransferAmount <= 0}
-            className="w-full py-2.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-xs transition disabled:opacity-35"
+            className="w-full py-3 rounded-[14px] bg-[#1C1C1E] active:opacity-80 text-white font-semibold text-xs transition disabled:opacity-35"
           >
             {submittingTransfer
               ? '記録中...'
@@ -553,9 +503,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       </section>
 
       {/* 2. Balance Reconciliation */}
-      <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3">
-        <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
-          <Scale className="w-4 h-4 text-neutral-600" />
+      <section className="ios-card p-4 space-y-3">
+        <h2 className="text-sm font-bold text-[#1C1C1E] flex items-center gap-1.5">
           <span>残高合わせ</span>
           <InfoButton
             title="残高合わせ"
@@ -564,16 +513,24 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </h2>
 
         {/* Wallet Selector for Reconciliation */}
-        <div className="grid grid-cols-3 bg-neutral-100 p-1 rounded-xl">
+        <div className="relative grid grid-cols-3 ios-segmented">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-[3px] bottom-[3px] left-[3px] rounded-[9px] ios-segmented-active transition-transform duration-250 ease-[cubic-bezier(0.32,0.72,0,1)] will-change-transform"
+            style={{
+              width: 'calc((100% - 6px) / 3)',
+              transform: `translate3d(${WALLET_SOURCES.indexOf(reconcileWallet) * 100}%, 0, 0)`,
+            }}
+          />
           {WALLET_SOURCES.map((w) => (
             <button
               key={w}
               type="button"
-              onClick={() => setReconcileWallet(w)}
-              className={`py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition ${
+              onClick={() => handleSelectReconcileWallet(w)}
+              className={`relative z-10 py-1.5 rounded-[9px] text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors duration-200 ${
                 reconcileWallet === w
-                  ? 'bg-white text-neutral-900 shadow-xs'
-                  : 'text-neutral-500 hover:text-neutral-800'
+                  ? 'text-[#1C1C1E]'
+                  : 'text-[#636366]'
               }`}
             >
               <span className={`w-1.5 h-1.5 rounded-full ${WALLET_DOT[w]}`} />
@@ -584,18 +541,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         <form onSubmit={handleReconcile} className="space-y-3">
           <div className="grid grid-cols-2 gap-2.5 text-xs">
-            <div className="rounded-xl bg-[#f6f7f9] p-3">
-              <div className="text-neutral-500">アプリ上の{WALLET_LABELS[reconcileWallet]}</div>
-              <div className="text-base font-bold tabular-nums text-neutral-900 mt-0.5">
+            <div className="ios-inset p-3">
+              <div className="text-[#8E8E93]">現在の記録</div>
+              <div className="text-base font-bold tabular-nums text-[#1C1C1E] mt-0.5">
                 {formatYen(currentReconcileExpected)}
               </div>
             </div>
-            <div className="rounded-xl bg-[#f6f7f9] p-3">
-              <div className="text-neutral-500">差額（自動調整）</div>
+            <div className="ios-inset p-3">
+              <div className="text-[#8E8E93]">差額（自動調整）</div>
               <div
                 className={`text-base font-bold tabular-nums mt-0.5 ${
                   reconcileDelta === 0
-                    ? 'text-neutral-400'
+                    ? 'text-[#AEAEB2]'
                     : reconcileDelta > 0
                       ? 'text-emerald-700'
                       : 'text-red-600'
@@ -608,25 +565,25 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <div>
-              <label className="block text-xs text-neutral-500 mb-1">
-                現在の実際の{WALLET_LABELS[reconcileWallet]}（円）
+              <label className="block text-xs text-[#8E8E93] mb-1">
+                実際の残高（円）
               </label>
               <input
                 type="number"
                 inputMode="numeric"
                 value={actualBalanceStr}
                 onChange={(e) => setActualBalanceStr(e.target.value)}
-                className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 focus:border-neutral-900 focus:bg-white px-3 py-2 text-sm font-bold tabular-nums text-neutral-900 outline-none"
+                className="w-full rounded-[12px] bg-[#F2F2F7]/85 border border-transparent focus:border-[#1C1C1E] focus:bg-white px-3 py-2 text-base font-bold tabular-nums text-[#1C1C1E] outline-none"
               />
             </div>
             <div>
-              <label className="block text-xs text-neutral-500 mb-1">メモ（任意）</label>
+              <label className="block text-xs text-[#8E8E93] mb-1">メモ（任意）</label>
               <input
                 type="text"
                 value={reconcileNote}
                 onChange={(e) => setReconcileNote(e.target.value)}
                 placeholder="例: 残高確認"
-                className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 focus:border-neutral-900 focus:bg-white px-3 py-2 text-sm text-neutral-900 outline-none"
+                className="w-full rounded-[12px] bg-[#F2F2F7]/85 border border-transparent focus:border-[#1C1C1E] focus:bg-white px-3 py-2 text-xs text-[#1C1C1E] placeholder:text-[#AEAEB2] outline-none"
               />
             </div>
           </div>
@@ -634,7 +591,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <button
             type="submit"
             disabled={reconciling || reconcileDelta === 0}
-            className="w-full py-2.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-xs transition disabled:opacity-35"
+            className="w-full py-3 rounded-[14px] bg-[#1C1C1E] active:opacity-80 text-white font-semibold text-xs transition disabled:opacity-35"
           >
             {reconciling ? '調整中...' : `${WALLET_LABELS[reconcileWallet]}をこの残高に合わせる`}
           </button>
@@ -642,78 +599,101 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       </section>
 
       {/* 3. Basic Settings */}
-      <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3">
-        <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
-          <Settings2 className="w-4 h-4 text-neutral-600" />
-          <span>基本設定・ルール</span>
+      <section className="ios-card p-4 space-y-3">
+        <h2 className="text-sm font-bold text-[#1C1C1E] flex items-center gap-1.5">
+          <span>基本設定</span>
           <InfoButton
-            title="基本設定・ルール"
-            content="開始時の各残高・余力から除外する安全枠・カードの自動精算を設定します。引き落とし日は三井住友カード(26日)・JCBカード(10日)・ビューカード(4日)で、土日祝は翌平日に調整されます。"
+            title="基本設定"
+            content="余力から除外する安全枠、カードの自動精算、および各カードの締め日・支払日を設定します。支払日が土日祝の場合は翌平日に自動調整され、変更内容は今後の新規登録や予定計算に反映されます。"
           />
         </h2>
 
         <form onSubmit={handleSaveSettings} className="space-y-3">
-          <div className="grid grid-cols-3 gap-2">
-            <div>
-              <label className="block text-[11px] text-neutral-500 mb-1">初期 現金残高</label>
-              <input
-                type="number"
-                inputMode="numeric"
-                value={initialCashStr}
-                onChange={(e) => setInitialCashStr(e.target.value)}
-                className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-2.5 py-2 text-xs tabular-nums text-neutral-900 outline-none"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-neutral-500 mb-1">初期 PayPay</label>
-              <input
-                type="number"
-                inputMode="numeric"
-                value={initialPaypayStr}
-                onChange={(e) => setInitialPaypayStr(e.target.value)}
-                className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-2.5 py-2 text-xs tabular-nums text-neutral-900 outline-none"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-neutral-500 mb-1">初期 Suica</label>
-              <input
-                type="number"
-                inputMode="numeric"
-                value={initialSuicaStr}
-                onChange={(e) => setInitialSuicaStr(e.target.value)}
-                className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-2.5 py-2 text-xs tabular-nums text-neutral-900 outline-none"
-              />
-            </div>
-          </div>
-
           <div>
-            <label className="block text-xs text-neutral-500 mb-1">安全枠（余力から除外・円）</label>
+            <label className="block text-xs text-[#8E8E93] mb-1">安全枠（余力から除外・円）</label>
             <input
               type="number"
               inputMode="numeric"
               min="0"
               value={safetyBufferStr}
               onChange={(e) => setSafetyBufferStr(e.target.value)}
-              className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2 text-sm tabular-nums text-neutral-900 outline-none"
+              className="w-full rounded-[12px] bg-[#F2F2F7]/85 border border-transparent px-3 py-2 text-xs tabular-nums text-[#1C1C1E] outline-none"
             />
           </div>
 
-          <label className="flex items-center justify-between p-3 rounded-xl bg-[#f6f7f9] cursor-pointer">
-            <div className="text-xs font-semibold text-neutral-800">
-              引き落とし日にカードを自動精算
+          <div className="space-y-1.5">
+            <label className="block text-xs text-[#8E8E93]">カードの締め日・支払日</label>
+            <div className="ios-inset overflow-hidden divide-y divide-black/[0.05]">
+              {CARD_SOURCES.map((card) => (
+                <div
+                  key={card}
+                  className="px-3 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: CARD_DEFINITIONS[card].color }}
+                    />
+                    <span className="text-xs font-medium text-[#1C1C1E] truncate">
+                      {CARD_DEFINITIONS[card].label}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <label className="flex items-center gap-1 text-[10px] text-[#8E8E93]">
+                      <span>締め日</span>
+                      <select
+                        value={cardSchedules[card].closingDay}
+                        onChange={(e) =>
+                          updateCardSchedule(card, 'closingDay', Number(e.target.value))
+                        }
+                        aria-label={`${CARD_DEFINITIONS[card].label}の締め日`}
+                        className="rounded-[9px] bg-white border border-black/[0.08] px-1.5 py-1 text-xs tabular-nums text-[#1C1C1E] outline-none"
+                      >
+                        {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                          <option key={d} value={d}>
+                            {d === 31 ? '月末' : `${d}日`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="flex items-center gap-1 text-[10px] text-[#8E8E93]">
+                      <span>支払日</span>
+                      <select
+                        value={cardSchedules[card].paymentDay}
+                        onChange={(e) =>
+                          updateCardSchedule(card, 'paymentDay', Number(e.target.value))
+                        }
+                        aria-label={`${CARD_DEFINITIONS[card].label}の支払日`}
+                        className="rounded-[9px] bg-white border border-black/[0.08] px-1.5 py-1 text-xs tabular-nums text-[#1C1C1E] outline-none"
+                      >
+                        {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                          <option key={d} value={d}>
+                            {d === 31 ? '月末' : `${d}日`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              ))}
             </div>
-            <input
-              type="checkbox"
+          </div>
+
+          <div className="flex items-center justify-between p-3 ios-inset">
+            <span className="text-xs font-semibold text-[#1C1C1E]">
+              引き落とし日にカードを自動精算
+            </span>
+            <IosSwitch
               checked={autoSettle}
-              onChange={(e) => setAutoSettle(e.target.checked)}
-              className="w-5 h-5 accent-neutral-900 rounded"
+              onChange={setAutoSettle}
+              ariaLabel="引き落とし日にカードを自動精算"
             />
-          </label>
+          </div>
 
           <button
             type="submit"
             disabled={savingSettings}
-            className="w-full py-2.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition disabled:opacity-40"
+            className="w-full py-3 rounded-[14px] bg-[#1C1C1E] active:opacity-80 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition disabled:opacity-40"
           >
             <Save className="w-3.5 h-3.5" />
             {savingSettings ? '保存中...' : '設定を保存'}
@@ -722,12 +702,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       </section>
 
       {/* 4. Quick Input Presets */}
-      <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3">
-        <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
-          <Sparkles className="w-4 h-4 text-neutral-600" />
-          <span>クイック入力プリセット</span>
+      <section className="ios-card p-4 space-y-3">
+        <h2 className="text-sm font-bold text-[#1C1C1E] flex items-center gap-1.5">
+          <span>入力プリセット</span>
           <InfoButton
-            title="クイック入力プリセット"
+            title="入力プリセット"
             content="よく使う支出・収入を登録しておくと、入力画面にワンタップボタンとして並びます。"
           />
         </h2>
@@ -736,13 +715,13 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           {presets.map((p) => (
             <div
               key={p.id}
-              className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-full bg-neutral-100 text-xs text-neutral-800"
+              className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-full bg-[#F2F2F7] text-xs text-[#1C1C1E]"
             >
               <span>
                 {p.name}
                 {p.amount ? ` ¥${p.amount.toLocaleString()}` : ''}
               </span>
-              <span className="text-[10px] text-neutral-400">
+              <span className="text-[10px] text-[#8E8E93]">
                 {p.kind === 'expense'
                   ? SOURCE_LABELS[p.source as ExpenseSource] ?? p.source
                   : p.source === 'salary'
@@ -752,7 +731,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <button
                 type="button"
                 onClick={() => handleDeletePreset(p.id)}
-                className="p-0.5 text-neutral-400 hover:text-red-600"
+                className="p-0.5 text-[#AEAEB2] active:text-red-600"
                 aria-label="削除"
               >
                 <Trash2 className="w-3 h-3" />
@@ -769,7 +748,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               setPresetKind(k);
               setPresetSource(k === 'expense' ? 'smbc' : 'salary');
             }}
-            className="rounded-xl bg-[#f6f7f9] border border-neutral-200 px-2.5 py-2 text-xs text-neutral-900"
+            className="rounded-[12px] bg-[#F2F2F7]/85 border border-transparent px-2.5 py-2 text-xs text-[#1C1C1E]"
           >
             <option value="expense">支出</option>
             <option value="income">収入</option>
@@ -778,7 +757,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <select
             value={presetSource}
             onChange={(e) => setPresetSource(e.target.value)}
-            className="rounded-xl bg-[#f6f7f9] border border-neutral-200 px-2.5 py-2 text-xs text-neutral-900"
+            className="rounded-[12px] bg-[#F2F2F7]/85 border border-transparent px-2.5 py-2 text-xs text-[#1C1C1E]"
           >
             {presetKind === 'expense' ? (
               EXPENSE_SOURCES.map((src) => (
@@ -799,7 +778,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             value={presetName}
             onChange={(e) => setPresetName(e.target.value)}
             placeholder="名前 (例: 学食)"
-            className="rounded-xl bg-[#f6f7f9] border border-neutral-200 px-2.5 py-2 text-xs text-neutral-900 outline-none"
+            className="rounded-[12px] bg-[#F2F2F7]/85 border border-transparent px-2.5 py-2 text-xs text-[#1C1C1E] placeholder:text-[#AEAEB2] outline-none"
           />
 
           <div className="flex gap-1.5">
@@ -808,12 +787,12 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               inputMode="numeric"
               value={presetAmountStr}
               onChange={(e) => setPresetAmountStr(e.target.value)}
-              placeholder="金額(任意)"
-              className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-2.5 py-2 text-xs text-neutral-900 outline-none"
+              placeholder="金額"
+              className="w-full rounded-[12px] bg-[#F2F2F7]/85 border border-transparent px-2.5 py-2 text-xs text-[#1C1C1E] placeholder:text-[#AEAEB2] outline-none"
             />
             <button
               type="submit"
-              className="px-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white transition"
+              className="px-3 rounded-[12px] bg-[#1C1C1E] active:opacity-80 text-white transition shrink-0"
               aria-label="プリセット追加"
             >
               <Plus className="w-4 h-4" />
@@ -823,85 +802,40 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       </section>
 
       {/* 5. Logs */}
-      {(transfers.length > 0 || settlements.length > 0 || adjustments.length > 0) && (
-        <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3">
-          <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
-            <CreditCard className="w-4 h-4 text-neutral-600" />
-            チャージ・精算・残高調整ログ
+      {(settlements.length > 0 || adjustments.length > 0) && (
+        <section className="ios-card p-4 space-y-3">
+          <h2 className="text-sm font-bold text-[#1C1C1E] flex items-center gap-1.5">
+            <span>操作履歴</span>
+            <InfoButton
+              title="操作履歴"
+              content="カードの精算や残高合わせの最新履歴（各最大10件）を確認できます。ゴミ箱アイコンから各操作を取り消して元の残高に戻せます。"
+            />
           </h2>
 
-          {transfers.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="text-[11px] text-neutral-500">PayPay・Suica 入金履歴</div>
-              {transfers.slice(0, 10).map((t) => (
-                <div
-                  key={t.id}
-                  className="flex items-center justify-between gap-2 text-xs bg-[#f6f7f9] rounded-xl px-3 py-2"
-                >
-                  <div className="min-w-0">
-                    <div className="text-neutral-800 font-medium truncate">
-                      {formatDateShort(t.date)}{' '}
-                      {t.fundingSource === 'direct'
-                        ? `${WALLET_LABELS[t.targetWallet]} 直接加算`
-                        : `${FUNDING_SOURCE_LABELS[t.fundingSource]} → ${WALLET_LABELS[t.targetWallet]}`}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-neutral-400">
-                      {t.dueDate && (
-                        <span>
-                          {t.isSettled
-                            ? `精算済 (${formatDateShort(t.dueDate)})`
-                            : `引落 ${formatDateShort(t.dueDate)}`}
-                        </span>
-                      )}
-                      {t.memo && <span className="truncate max-w-[160px]">{t.memo}</span>}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`font-bold tabular-nums ${
-                        t.fundingSource === 'direct' ? 'text-emerald-700' : 'text-neutral-900'
-                      }`}
-                    >
-                      {t.fundingSource === 'direct' ? formatYen(t.amount, true) : formatYen(t.amount)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteTransfer(t)}
-                      className="p-1 text-neutral-400 hover:text-red-600"
-                      aria-label="入金を取り消す"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
           {settlements.length > 0 && (
-            <div className="space-y-1.5 pt-1">
-              <div className="text-[11px] text-neutral-500">カード精算履歴</div>
+            <div className="space-y-1.5">
+              <div className="text-[11px] text-[#8E8E93]">カード精算</div>
               {settlements.slice(0, 10).map((s) => (
                 <div
                   key={s.id}
-                  className="flex items-center justify-between text-xs bg-[#f6f7f9] rounded-xl px-3 py-2"
+                  className="flex items-center justify-between text-xs ios-inset px-3 py-2"
                 >
                   <div>
-                    <span className="text-neutral-800 font-medium">
+                    <span className="text-[#1C1C1E] font-medium">
                       {formatDateShort(s.settlementDate)} {SOURCE_LABELS[s.cardSource]}
                     </span>
-                    <span className="text-[10px] text-neutral-400 ml-1.5">
+                    <span className="text-[10px] text-[#8E8E93] ml-1.5">
                       {s.mode === 'auto' ? '自動' : s.mode === 'manual_full' ? '全額手動' : '金額指定'}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="font-bold tabular-nums text-neutral-900">
+                    <span className="font-bold tabular-nums text-[#1C1C1E]">
                       {formatYen(s.amount)}
                     </span>
                     <button
                       type="button"
                       onClick={() => handleDeleteSettlement(s.id)}
-                      className="p-1 text-neutral-400 hover:text-red-600"
+                      className="p-1 text-[#AEAEB2] active:text-red-600"
                       aria-label="精算を取り消す"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -914,22 +848,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
           {adjustments.length > 0 && (
             <div className="space-y-1.5 pt-1">
-              <div className="text-[11px] text-neutral-500">残高合わせ履歴</div>
+              <div className="text-[11px] text-[#8E8E93]">残高合わせ</div>
               {adjustments.slice(0, 10).map((a) => (
                 <div
                   key={a.id}
-                  className="flex items-center justify-between gap-2 text-xs bg-[#f6f7f9] rounded-xl px-3 py-2"
+                  className="flex items-center justify-between gap-2 text-xs ios-inset px-3 py-2"
                 >
-                  <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
-                    <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${WALLET_BADGE[a.wallet]}`}
-                    >
-                      {WALLET_LABELS[a.wallet]}
+                  <div className="min-w-0 flex items-center gap-1.5">
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${WALLET_DOT[a.wallet]}`} />
+                    <span className="text-[#1C1C1E] truncate">
+                      {formatDateShort(a.date)} {WALLET_LABELS[a.wallet]} · {a.note || '残高合わせ'}
                     </span>
-                    <span className="text-neutral-800 truncate">
-                      {formatDateShort(a.date)} {a.note || '残高合わせ'}
-                    </span>
-                    <span className="text-[10px] text-neutral-400">
+                    <span className="text-[10px] text-[#8E8E93] shrink-0">
                       → {formatYen(a.actualBalance)}
                     </span>
                   </div>
@@ -944,7 +874,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     <button
                       type="button"
                       onClick={() => handleDeleteAdjustment(a.id)}
-                      className="p-1 text-neutral-400 hover:text-red-600"
+                      className="p-1 text-[#AEAEB2] active:text-red-600"
                       aria-label="調整を取り消す"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -958,25 +888,24 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       )}
 
       {/* 6. Export */}
-      <section className="rounded-2xl bg-white border border-neutral-200 p-4 flex items-center justify-between gap-3">
-        <h2 className="text-sm font-bold text-neutral-900 flex items-center gap-1.5">
-          <Download className="w-4 h-4 text-neutral-600" />
-          <span>データバックアップ</span>
+      <section className="ios-card p-4 flex items-center justify-between gap-3">
+        <h2 className="text-sm font-bold text-[#1C1C1E] flex items-center gap-1.5">
+          <span>バックアップ</span>
           <InfoButton
-            title="データバックアップ"
+            title="バックアップ"
             content="JSON または CSV 形式で全データをダウンロードしてバックアップできます。"
           />
         </h2>
         <div className="flex gap-2">
           <a
             href="/api/export?format=csv"
-            className="px-3 py-2 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-xs font-semibold text-neutral-800"
+            className="px-3.5 py-2 rounded-full bg-[#F2F2F7] active:bg-black/[0.08] text-xs font-semibold text-[#1C1C1E] transition"
           >
             CSV
           </a>
           <a
             href="/api/export?format=json"
-            className="px-3 py-2 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-xs font-semibold text-neutral-800"
+            className="px-3.5 py-2 rounded-full bg-[#F2F2F7] active:bg-black/[0.08] text-xs font-semibold text-[#1C1C1E] transition"
           >
             JSON
           </a>

@@ -3,6 +3,7 @@ import { pool } from './db.js';
 import {
   CARD_DEFINITIONS,
   CARD_SOURCES,
+  DEFAULT_CARD_SCHEDULES,
   isCardSource,
   type AnnualIncomeSummary,
   type AppSettings,
@@ -12,6 +13,7 @@ import {
   type AssetOverview,
   type BalanceAdjustment,
   type CardHoldSummary,
+  type CardSchedules,
   type CardSettlement,
   type CardSource,
   type CashDebitScheduleItem,
@@ -418,7 +420,8 @@ export function getSubscriptionPostingDateIfDue(
     startYearMonth: string;
   },
   targetYearMonth: string,
-  todayStr: string
+  todayStr: string,
+  cardSchedules?: CardSchedules
 ): { expenseDate: string; dueDate: string | null } | null {
   if (sub.startYearMonth > targetYearMonth) return null;
   const targetMonth = Number(targetYearMonth.slice(5, 7));
@@ -436,13 +439,13 @@ export function getSubscriptionPostingDateIfDue(
 
   return {
     expenseDate: `${targetYearMonth}-01`,
-    dueDate: getSubscriptionCardDueDate(sub.source, targetYearMonth),
+    dueDate: getSubscriptionCardDueDate(sub.source, targetYearMonth, cardSchedules),
   };
 }
 
 export async function listSubscriptions(todayStr: string = getTodayJST()): Promise<Subscription[]> {
   const currentYearMonth = todayStr.slice(0, 7);
-  const [subRes, runRes] = await Promise.all([
+  const [subRes, runRes, settings] = await Promise.all([
     pool.query<RawSubscriptionRow>(
       `SELECT id, name, amount, cycle, billing_month, billing_day, source, active, start_year_month, memo, created_at
        FROM subscriptions
@@ -452,6 +455,7 @@ export async function listSubscriptions(todayStr: string = getTodayJST()): Promi
       `SELECT subscription_id FROM subscription_runs WHERE billing_year_month = $1`,
       [currentYearMonth]
     ),
+    getSettings(),
   ]);
 
   const postedSet = new Set(runRes.rows.map((r) => r.subscription_id));
@@ -470,7 +474,7 @@ export async function listSubscriptions(todayStr: string = getTodayJST()): Promi
     );
     const nextDueDate = !isCardSource(row.source)
       ? getSubscriptionCashDebitDate(billingDay, nextBillingYm)
-      : getSubscriptionCardDueDate(row.source, nextBillingYm);
+      : getSubscriptionCardDueDate(row.source, nextBillingYm, settings.cardSchedules);
 
     return {
       id: row.id,
@@ -507,6 +511,7 @@ export async function runAutoSubscriptions(todayStr: string = getTodayJST()): Pr
   try {
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock(94827166)');
+    const settings = await getSettings(client);
 
     const { rows: subs } = await client.query<RawSubscriptionRow>(
       `SELECT id, name, amount, cycle, billing_month, billing_day, source, active, start_year_month, memo, created_at
@@ -533,7 +538,8 @@ export async function runAutoSubscriptions(todayStr: string = getTodayJST()): Pr
             startYearMonth: sub.start_year_month,
           },
           targetYm,
-          todayStr
+          todayStr,
+          settings.cardSchedules
         );
         if (!posting) continue;
 
@@ -635,6 +641,30 @@ export function mapAdjustment(row: RawAdjustmentRow): BalanceAdjustment {
   };
 }
 
+export function normalizeCardSchedules(raw: unknown): CardSchedules {
+  const result: CardSchedules = {
+    smbc: { ...DEFAULT_CARD_SCHEDULES.smbc },
+    jcb: { ...DEFAULT_CARD_SCHEDULES.jcb },
+    view: { ...DEFAULT_CARD_SCHEDULES.view },
+  };
+  if (!raw || typeof raw !== 'object') return result;
+  const obj = raw as Record<string, unknown>;
+  for (const card of CARD_SOURCES) {
+    const entry = obj[card];
+    if (!entry || typeof entry !== 'object') continue;
+    const e = entry as Record<string, unknown>;
+    const closingDay = Number(e.closingDay);
+    const paymentDay = Number(e.paymentDay);
+    if (Number.isInteger(closingDay) && closingDay >= 1 && closingDay <= 31) {
+      result[card].closingDay = closingDay;
+    }
+    if (Number.isInteger(paymentDay) && paymentDay >= 1 && paymentDay <= 31) {
+      result[card].paymentDay = paymentDay;
+    }
+  }
+  return result;
+}
+
 export async function getSettings(client?: PoolClient): Promise<AppSettings> {
   const db = client ?? pool;
   const { rows } = await db.query<{
@@ -644,9 +674,10 @@ export async function getSettings(client?: PoolClient): Promise<AppSettings> {
     safety_buffer: number;
     auto_settle_cards: boolean;
     default_expense_source: ExpenseSource;
+    card_schedules: unknown;
   }>(
     `SELECT initial_cash_pool, initial_paypay_balance, initial_suica_balance,
-            safety_buffer, auto_settle_cards, default_expense_source
+            safety_buffer, auto_settle_cards, default_expense_source, card_schedules
      FROM app_settings
      WHERE id = 1`
   );
@@ -659,6 +690,7 @@ export async function getSettings(client?: PoolClient): Promise<AppSettings> {
     safetyBuffer: Number(row?.safety_buffer ?? 0),
     autoSettleCards: Boolean(row?.auto_settle_cards ?? true),
     defaultExpenseSource: row?.default_expense_source ?? 'smbc',
+    cardSchedules: normalizeCardSchedules(row?.card_schedules),
   };
 }
 
@@ -1095,7 +1127,8 @@ export function getOverdueUnconfirmedSalaries(
 export function summarizeCardHolds(
   unsettledByCard: Record<CardSource, Map<string, number>>,
   totalUnsettledByCard: Record<CardSource, number>,
-  today: string
+  today: string,
+  cardSchedules?: CardSchedules
 ): {
   cardSummaries: CardHoldSummary[];
   totalCardHold: number;
@@ -1103,7 +1136,7 @@ export function summarizeCardHolds(
   nextPaymentDebits: Array<{ dueDate: string; amount: number }>;
 } {
   const cardSummaries: CardHoldSummary[] = CARD_SOURCES.map((card) => {
-    const nextPaymentDate = getNextCardPaymentDate(card, today);
+    const nextPaymentDate = getNextCardPaymentDate(card, today, cardSchedules);
     const map = unsettledByCard[card];
     const upcomingSchedule = Array.from(map.entries())
       .map(([dueDate, amount]) => ({ dueDate, amount }))
@@ -1120,7 +1153,11 @@ export function summarizeCardHolds(
     }
 
     return {
-      card: CARD_DEFINITIONS[card],
+      card: {
+        ...CARD_DEFINITIONS[card],
+        closingDay: cardSchedules?.[card]?.closingDay ?? CARD_DEFINITIONS[card].closingDay,
+        paymentDay: cardSchedules?.[card]?.paymentDay ?? CARD_DEFINITIONS[card].paymentDay,
+      },
       unsettledTotal: totalUnsettledByCard[card],
       nextPaymentDate,
       nextPaymentAmount,
@@ -1553,7 +1590,8 @@ export async function buildDashboardSummary(options?: {
   const { cardSummaries, allCardDebits } = summarizeCardHolds(
     allocated.unsettledByCard,
     allocated.totalUnsettledByCard,
-    today
+    today,
+    settings.cardSchedules
   );
 
   const postedSubRuns = new Set(

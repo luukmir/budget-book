@@ -6,6 +6,7 @@ import {
   getCardPaymentDateForMonth,
   getJapaneseBankHolidays,
   getMonthRange,
+  getNextCardPaymentDate,
   getSubscriptionCardDueDate,
   getSubscriptionCashDebitDate,
   getSundayWeekRange,
@@ -1043,5 +1044,26 @@ describe('Japanese bank holidays & card due dates', () => {
       isSufficient: true,
       shortfall: 0,
     });
+  });
+
+  it('respects custom cardSchedules for closing day, payment day, and month-end clamping', () => {
+    const custom = {
+      smbc: { closingDay: 15, paymentDay: 27 },
+      jcb: { closingDay: 31, paymentDay: 31 },
+    };
+
+    // SMBC custom: 15日締め・翌月27日払い (2027-02-27 is Sat -> 2027-03-01 Mon)
+    expect(calculateCardDueDate('smbc', '2027-01-15', custom)).toBe('2027-03-01');
+    expect(calculateCardDueDate('smbc', '2027-01-16', custom)).toBe('2027-03-29'); // 3/27 Sat -> 3/29 Mon
+    expect(getSubscriptionCardDueDate('smbc', '2027-01', custom)).toBe('2027-03-01');
+    expect(getNextCardPaymentDate('smbc', '2027-01-28', custom)).toBe('2027-03-01');
+
+    // JCB custom: 月末締め・翌月末払い (clamped to Feb 28; 2027-02-28 is Sun -> 2027-03-01 Mon)
+    expect(calculateCardDueDate('jcb', '2027-01-31', custom)).toBe('2027-03-01');
+    expect(getSubscriptionCardDueDate('jcb', '2027-01', custom)).toBe('2027-03-01');
+    expect(getNextCardPaymentDate('jcb', '2027-02-01', custom)).toBe('2027-03-01');
+
+    // Unspecified card falls back to default (View: 5日締め・翌月4日払い)
+    expect(calculateCardDueDate('view', '2026-12-05', custom)).toBe('2027-01-04');
   });
 });

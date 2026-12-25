@@ -39,6 +39,7 @@ import {
   TRANSFER_FUNDING_SOURCES,
   TRANSFER_TARGET_WALLETS,
   WALLET_LABELS,
+  type CardSchedules,
   type CardSource,
   type ExpenseSource,
   type IncomeCategory,
@@ -226,7 +227,8 @@ app.post('/api/expenses', async (c) => {
     if (typeof body.dueDate === 'string' && DATE_RE.test(body.dueDate)) {
       dueDate = body.dueDate;
     } else {
-      dueDate = calculateCardDueDate(source, date);
+      const settings = await getSettings();
+      dueDate = calculateCardDueDate(source, date, settings.cardSchedules);
     }
   }
 
@@ -272,7 +274,8 @@ app.patch('/api/expenses/:id', async (c) => {
     if (typeof body.dueDate === 'string' && DATE_RE.test(body.dueDate)) {
       dueDate = body.dueDate;
     } else {
-      dueDate = calculateCardDueDate(source, date);
+      const settings = await getSettings();
+      dueDate = calculateCardDueDate(source, date, settings.cardSchedules);
     }
   }
 
@@ -512,10 +515,11 @@ app.post('/api/planned-salaries/:id/confirm', async (c) => {
 
     const incomeName =
       typeof body.name === 'string' && body.name.trim() ? body.name.trim() : ps.label;
+    const [ymY, ymM] = ps.yearMonth.split('-').map(Number);
     const incomeMemo =
       typeof body.memo === 'string' && body.memo.trim()
         ? body.memo.trim()
-        : `${ps.yearMonth} 給料見込確定 (${ps.hourlyRate.toLocaleString()}円 × ${ps.hours}h)`;
+        : `${ymY}年${ymM}月（¥${ps.hourlyRate.toLocaleString()}×${ps.hours}h）`;
 
     const incRes = await client.query(
       `INSERT INTO incomes (category, name, amount, date, planned_salary_id, memo)
@@ -679,7 +683,8 @@ app.post('/api/transfers', async (c) => {
     if (typeof body.dueDate === 'string' && DATE_RE.test(body.dueDate)) {
       dueDate = body.dueDate;
     } else {
-      dueDate = calculateCardDueDate(fundingSource, date);
+      const settings = await getSettings();
+      dueDate = calculateCardDueDate(fundingSource, date, settings.cardSchedules);
     }
   }
 
@@ -723,7 +728,8 @@ app.patch('/api/transfers/:id', async (c) => {
     if (typeof body.dueDate === 'string' && DATE_RE.test(body.dueDate)) {
       dueDate = body.dueDate;
     } else {
-      dueDate = calculateCardDueDate(fundingSource, date);
+      const settings = await getSettings();
+      dueDate = calculateCardDueDate(fundingSource, date, settings.cardSchedules);
     }
   }
 
@@ -836,6 +842,34 @@ app.patch('/api/settings', async (c) => {
     ? body.defaultExpenseSource
     : current.defaultExpenseSource;
 
+  const cardSchedules: CardSchedules = {
+    smbc: { ...current.cardSchedules.smbc },
+    jcb: { ...current.cardSchedules.jcb },
+    view: { ...current.cardSchedules.view },
+  };
+  if (body.cardSchedules && typeof body.cardSchedules === 'object') {
+    const rawSchedules = body.cardSchedules as Record<string, unknown>;
+    for (const card of CARD_SOURCES) {
+      const entry = rawSchedules[card];
+      if (!entry || typeof entry !== 'object') continue;
+      const e = entry as Record<string, unknown>;
+      if (e.closingDay !== undefined) {
+        const closingDay = Number(e.closingDay);
+        if (!Number.isInteger(closingDay) || closingDay < 1 || closingDay > 31) {
+          return c.json({ error: 'カードの締め日・支払日は1〜31日で指定してください' }, 400);
+        }
+        cardSchedules[card].closingDay = closingDay;
+      }
+      if (e.paymentDay !== undefined) {
+        const paymentDay = Number(e.paymentDay);
+        if (!Number.isInteger(paymentDay) || paymentDay < 1 || paymentDay > 31) {
+          return c.json({ error: 'カードの締め日・支払日は1〜31日で指定してください' }, 400);
+        }
+        cardSchedules[card].paymentDay = paymentDay;
+      }
+    }
+  }
+
   if (
     !Number.isFinite(initialCashPool) ||
     !Number.isFinite(initialPaypayBalance) ||
@@ -853,6 +887,7 @@ app.patch('/api/settings', async (c) => {
          safety_buffer = $4,
          auto_settle_cards = $5,
          default_expense_source = $6,
+         card_schedules = $7::jsonb,
          updated_at = NOW()
      WHERE id = 1`,
     [
@@ -862,6 +897,7 @@ app.patch('/api/settings', async (c) => {
       safetyBuffer,
       autoSettleCards,
       defaultExpenseSource,
+      JSON.stringify(cardSchedules),
     ]
   );
 
@@ -1170,7 +1206,12 @@ app.patch('/api/subscriptions/:id', async (c) => {
             );
           }
         } else {
-          const dueDate = getSubscriptionCardDueDate(source, currentYearMonth);
+          const settings = await getSettings(client);
+          const dueDate = getSubscriptionCardDueDate(
+            source,
+            currentYearMonth,
+            settings.cardSchedules
+          );
           await client.query(
             `UPDATE expenses
              SET name = $1, amount = $2, source = $3, date = $4, due_date = $5, memo = $6

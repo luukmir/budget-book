@@ -111,6 +111,19 @@ export function isWalletSource(source: string): source is WalletSource {
   return source === 'cash' || source === 'paypay' || source === 'suica';
 }
 
+export interface CardSchedule {
+  closingDay: number; // 1-31 (31 means end of month / 月末)
+  paymentDay: number; // 1-31 (31 means end of month / 月末)
+}
+
+export type CardSchedules = Record<CardSource, CardSchedule>;
+
+export const DEFAULT_CARD_SCHEDULES: CardSchedules = {
+  smbc: { closingDay: 31, paymentDay: 26 },
+  jcb: { closingDay: 15, paymentDay: 10 },
+  view: { closingDay: 5, paymentDay: 4 },
+};
+
 export interface AppSettings {
   initialCashPool: number;
   initialPaypayBalance: number;
@@ -118,6 +131,7 @@ export interface AppSettings {
   safetyBuffer: number;
   autoSettleCards: boolean;
   defaultExpenseSource: ExpenseSource;
+  cardSchedules: CardSchedules;
 }
 
 export interface Expense {

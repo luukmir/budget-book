@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, PieChart, TrendingDown, TrendingUp } from 'lucide-react';
+import { ChevronDown, ChevronUp, TrendingDown, TrendingUp } from 'lucide-react';
 import type { AssetHoldingType, AssetOverview } from '../../shared/types';
 import { formatDateShort, formatYen } from '../lib/format';
 import { InfoButton } from './InfoButton';
@@ -24,15 +24,15 @@ const HOLDING_TYPE_META: Record<
 > = {
   mutual_fund: {
     label: '投信',
-    badgeClass: 'bg-blue-50 text-blue-700 border-blue-200/80',
+    badgeClass: 'bg-blue-500/10 text-blue-700',
   },
   jp_stock: {
     label: '国内株式',
-    badgeClass: 'bg-amber-50 text-amber-700 border-amber-200/80',
+    badgeClass: 'bg-amber-500/10 text-amber-700',
   },
   us_stock: {
     label: '米国株式',
-    badgeClass: 'bg-violet-50 text-violet-700 border-violet-200/80',
+    badgeClass: 'bg-violet-500/10 text-violet-700',
   },
 };
 
@@ -135,6 +135,22 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const isScrubbingRef = useRef(false);
+  const donutSectionRef = useRef<HTMLDivElement | null>(null);
+  const donutSvgRef = useRef<SVGSVGElement | null>(null);
+
+  useEffect(() => {
+    if (activeSegKey === null) return;
+    const handleOutside = (e: PointerEvent) => {
+      if (
+        donutSectionRef.current &&
+        !donutSectionRef.current.contains(e.target as Node)
+      ) {
+        setActiveSegKey(null);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    return () => document.removeEventListener('pointerdown', handleOutside);
+  }, [activeSegKey]);
 
   useEffect(() => {
     if (activeHistoryDate === null) return;
@@ -237,15 +253,40 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
         const ratio = s.amount / positiveTotal;
         const length = ratio * circumference;
         const offset = -accRatio * circumference;
-        accRatio += ratio;
+        const startRatio = accRatio;
+        const endRatio = accRatio + ratio;
+        accRatio = endRatio;
         return {
           ...s,
           ratio,
           length,
           offset,
+          startRatio,
+          endRatio,
         };
       });
   }, [segments, positiveTotal, circumference]);
+
+  const handleDonutClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    const svg = donutSvgRef.current;
+    if (!svg || donutSlices.length === 0) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const x = ((e.clientX - rect.left) / rect.width) * 132 - 66;
+    const y = ((e.clientY - rect.top) / rect.height) * 132 - 66;
+    const dist = Math.hypot(x, y);
+    if (dist < 30) {
+      setActiveSegKey(null);
+      return;
+    }
+    if (dist > 66) return;
+    const rad = (Math.atan2(y, x) + Math.PI / 2 + Math.PI * 2) % (Math.PI * 2);
+    const fraction = rad / (Math.PI * 2);
+    const hit =
+      donutSlices.find((s) => fraction >= s.startRatio && fraction < s.endRatio) ??
+      donutSlices[donutSlices.length - 1];
+    setActiveSegKey((prev) => (prev === hit.key ? null : hit.key));
+  };
 
   const activeSegment = activeSegKey
     ? segments.find((s) => s.key === activeSegKey) ?? null
@@ -369,33 +410,36 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
   return (
     <div className="space-y-4">
       {/* Asset Portfolio Card */}
-      <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-4">
+      <section className="ios-card p-4 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
-            <PieChart className="w-4 h-4 text-neutral-700" />
-            <h2 className="text-sm font-bold text-neutral-900">資産管理</h2>
+            <h2 className="text-sm font-bold text-[#1C1C1E]">資産管理</h2>
+            <InfoButton
+              title="資産管理"
+              content="現金・PayPay・Suica の残高と、NISA・証券口座の投資資産（証券余力を含む）を合算した総資産と構成比です。円グラフや項目をタップすると内訳の詳細を確認できます。"
+            />
           </div>
           {assets.hasData ? (
-            <span className="text-[11px] text-neutral-400 tabular-nums">
+            <span className="text-[11px] text-[#8E8E93] tabular-nums">
               NISA {updatedLabel} 更新
             </span>
           ) : (
-            <span className="text-[11px] text-neutral-400">NISA未同期</span>
+            <span className="text-[11px] text-[#8E8E93]">NISA未同期</span>
           )}
         </div>
 
         {/* Total Assets Hero */}
         <div className="flex items-end justify-between gap-2 flex-wrap">
           <div>
-            <div className="text-[11px] text-neutral-500">総資産</div>
-            <div className="text-2xl font-bold tracking-tight tabular-nums text-neutral-950 mt-0.5">
+            <div className="text-[11px] text-[#8E8E93]">総資産</div>
+            <div className="text-2xl font-bold tracking-tight tabular-nums text-[#1C1C1E] mt-0.5">
               {formatYen(assets.totalAssets)}
             </div>
           </div>
 
           {assets.hasData && assets.dayPnl !== null && (
             <div className="text-right">
-              <div className="text-[10px] text-neutral-400">証券口座 前日比</div>
+              <div className="text-[10px] text-[#8E8E93]">証券口座 前日比</div>
               <div
                 className={`inline-flex items-center gap-0.5 text-xs font-bold tabular-nums ${
                   assets.dayPnl >= 0 ? 'text-emerald-600' : 'text-red-600'
@@ -418,8 +462,8 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
         {/* Sub Summary: Liquid vs Investment + Unrealized PnL Strip */}
         <div className="space-y-2">
           <div className="grid grid-cols-2 gap-2">
-            <div className="rounded-xl bg-[#f6f7f9] px-3 py-2.5">
-              <div className="flex items-center justify-between text-[11px] text-neutral-500">
+            <div className="ios-inset px-3 py-2.5">
+              <div className="flex items-center justify-between text-[11px] text-[#8E8E93]">
                 <span>現金・電子マネー</span>
                 <span className="tabular-nums font-medium">{liquidRatio.toFixed(1)}%</span>
               </div>
@@ -428,8 +472,8 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
               </div>
             </div>
 
-            <div className="rounded-xl bg-[#f6f7f9] px-3 py-2.5">
-              <div className="flex items-center justify-between text-[11px] text-neutral-500">
+            <div className="ios-inset px-3 py-2.5">
+              <div className="flex items-center justify-between text-[11px] text-[#8E8E93]">
                 <span>投資資産</span>
                 <span className="tabular-nums font-medium">{investmentRatio.toFixed(1)}%</span>
               </div>
@@ -440,8 +484,8 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
           </div>
 
           {assets.hasData && assets.unrealizedPnl !== null && (
-            <div className="rounded-xl bg-[#f6f7f9] px-3 py-2 flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-neutral-500 shrink-0">評価損益</span>
+            <div className="ios-inset px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-[#8E8E93] shrink-0">評価損益</span>
               <span
                 className={`text-xs font-bold tabular-nums whitespace-nowrap ${
                   assets.unrealizedPnl >= 0 ? 'text-emerald-600' : 'text-red-600'
@@ -457,9 +501,14 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
         </div>
 
         {/* Donut Chart + 5-Category Allocation */}
-        <div className="flex flex-col sm:flex-row items-center gap-4 pt-1">
+        <div ref={donutSectionRef} className="flex flex-col sm:flex-row items-center gap-4 pt-1">
           <div className="relative w-36 h-36 shrink-0">
-            <svg viewBox="0 0 132 132" className="w-full h-full -rotate-90">
+            <svg
+              ref={donutSvgRef}
+              viewBox="0 0 132 132"
+              className="w-full h-full -rotate-90 cursor-pointer"
+              onClick={handleDonutClick}
+            >
               <circle
                 cx="66"
                 cy="66"
@@ -467,6 +516,7 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
                 fill="none"
                 stroke="#f1f5f9"
                 strokeWidth="18"
+                pointerEvents="none"
               />
               {donutSlices.map((slice) => {
                 const isSelected = activeSegKey === slice.key;
@@ -483,12 +533,8 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
                     strokeDasharray={`${slice.length} ${circumference}`}
                     strokeDashoffset={slice.offset}
                     opacity={isDimmed ? 0.35 : 1}
-                    className="transition-all duration-200 cursor-pointer"
-                    onMouseEnter={() => setActiveSegKey(slice.key)}
-                    onMouseLeave={() => setActiveSegKey(null)}
-                    onClick={() =>
-                      setActiveSegKey((prev) => (prev === slice.key ? null : slice.key))
-                    }
+                    pointerEvents="none"
+                    className="transition-all duration-200"
                   />
                 );
               })}
@@ -531,8 +577,6 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
                 <button
                   key={seg.key}
                   type="button"
-                  onMouseEnter={() => setActiveSegKey(seg.key)}
-                  onMouseLeave={() => setActiveSegKey(null)}
                   onClick={() =>
                     setActiveSegKey((prev) => (prev === seg.key ? null : seg.key))
                   }
@@ -588,7 +632,7 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span
-                            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${meta.badgeClass}`}
+                            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md ${meta.badgeClass}`}
                           >
                             {meta.label}
                           </span>
@@ -640,16 +684,16 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
       </section>
 
       {/* Daily Total Assets Trend Line Chart */}
-      <section className="rounded-2xl bg-white border border-neutral-200 p-4 space-y-3">
+      <section className="ios-card p-4 space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5">
-            <h2 className="text-sm font-bold text-neutral-900">総資産推移</h2>
+            <h2 className="text-sm font-bold text-[#1C1C1E]">総資産推移</h2>
             <InfoButton
               title="総資産推移"
               content="毎朝の NISA レポート実行時に 1 日 1 回スナップショットが記録され、2 日目以降から推移線が描画されます。"
             />
           </div>
-          <div className="flex items-center gap-0.5 bg-neutral-100 rounded-lg p-0.5">
+          <div className="flex items-center gap-0.5 ios-segmented">
             {(['1M', '3M', '1Y', 'ALL'] as RangeKey[]).map((key) => (
               <button
                 key={key}
@@ -658,10 +702,10 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
                   setRange(key);
                   setActiveHistoryDate(null);
                 }}
-                className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition ${
+                className={`px-2 py-0.5 rounded-[8px] text-[11px] font-semibold transition ${
                   range === key
-                    ? 'bg-white text-neutral-900 shadow-xs'
-                    : 'text-neutral-500 hover:text-neutral-800'
+                    ? 'ios-segmented-active'
+                    : 'text-[#636366] active:opacity-70'
                 }`}
               >
                 {key === 'ALL' ? '全期間' : key}
@@ -675,10 +719,10 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
           <button
             type="button"
             onClick={() => toggleSeries('total')}
-            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border transition ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full transition ${
               showTotalLine
-                ? 'bg-orange-50 border-orange-200 text-orange-700 font-semibold'
-                : 'bg-white border-neutral-200 text-neutral-400'
+                ? 'bg-orange-500/10 text-orange-700 font-semibold'
+                : 'bg-[#F2F2F7] text-[#8E8E93]'
             }`}
           >
             <span className="w-2 h-2 rounded-full bg-orange-500" />
@@ -687,10 +731,10 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
           <button
             type="button"
             onClick={() => toggleSeries('cash')}
-            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border transition ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full transition ${
               showCashLine
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-700 font-semibold'
-                : 'bg-white border-neutral-200 text-neutral-400'
+                ? 'bg-emerald-500/10 text-emerald-700 font-semibold'
+                : 'bg-[#F2F2F7] text-[#8E8E93]'
             }`}
           >
             <span className="w-2 h-2 rounded-full bg-emerald-500" />
@@ -699,10 +743,10 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
           <button
             type="button"
             onClick={() => toggleSeries('invest')}
-            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border transition ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full transition ${
               showInvestLine
-                ? 'bg-blue-50 border-blue-200 text-blue-700 font-semibold'
-                : 'bg-white border-neutral-200 text-neutral-400'
+                ? 'bg-blue-500/10 text-blue-700 font-semibold'
+                : 'bg-[#F2F2F7] text-[#8E8E93]'
             }`}
           >
             <span className="w-2 h-2 rounded-full bg-blue-500" />
@@ -808,7 +852,7 @@ export const AssetSummarySection: React.FC<AssetSummarySectionProps> = ({ assets
                     y1={tick.y}
                     y2={tick.y}
                     stroke="#e5e7eb"
-                    strokeDasharray={idx === 2 ? undefined : '3 3'}
+                    strokeDasharray={idx === chartData.yTicks.length - 1 ? undefined : '3 3'}
                     strokeWidth="1"
                   />
                   <text

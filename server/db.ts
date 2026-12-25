@@ -32,6 +32,7 @@ export async function initDb(): Promise<void> {
         auto_settle_cards BOOLEAN NOT NULL DEFAULT TRUE,
         default_expense_source TEXT NOT NULL DEFAULT 'smbc'
           CHECK (default_expense_source IN ('cash', 'paypay', 'suica', 'smbc', 'jcb', 'view')),
+        card_schedules JSONB,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
@@ -39,6 +40,8 @@ export async function initDb(): Promise<void> {
         ADD COLUMN IF NOT EXISTS initial_paypay_balance BIGINT NOT NULL DEFAULT 0;
       ALTER TABLE app_settings
         ADD COLUMN IF NOT EXISTS initial_suica_balance BIGINT NOT NULL DEFAULT 0;
+      ALTER TABLE app_settings
+        ADD COLUMN IF NOT EXISTS card_schedules JSONB;
       ALTER TABLE app_settings
         DROP CONSTRAINT IF EXISTS app_settings_default_expense_source_check;
       ALTER TABLE app_settings

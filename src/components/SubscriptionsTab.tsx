@@ -1,33 +1,40 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  CalendarClock,
   CheckCircle2,
-  CreditCard,
-  Edit3,
   PauseCircle,
   PlayCircle,
   Plus,
-  Repeat,
   Trash2,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
+  CARD_DEFINITIONS,
   CARD_SOURCES,
   isCardSource,
   SOURCE_LABELS,
   WALLET_SOURCES,
+  type CardSchedules,
   type ExpenseSource,
   type Subscription,
   type SubscriptionCycle,
 } from '../../shared/types';
 import { getSubscriptionCardDueDate, getSubscriptionCashDebitDate } from '../../shared/holidays';
 import { api } from '../lib/api';
+import {
+  ensureSubscriptions,
+  setSubscriptionsCache,
+  useDataCache,
+} from '../lib/dataCache';
 import { formatDateShort, formatYearMonth, formatYen } from '../lib/format';
 import { InfoButton } from './InfoButton';
+import { IosSwitch } from './IosSwitch';
+import { useScrollLock } from '../lib/useScrollLock';
 
 interface SubscriptionsTabProps {
   today: string;
   defaultExpenseSource: ExpenseSource;
+  cardSchedules?: CardSchedules;
   refreshKey: number;
   onChanged: () => void;
 }
@@ -57,6 +64,42 @@ const POPULAR_TEMPLATES: Array<{
   { name: 'ジム', cycle: 'monthly', amount: 7700 },
 ];
 
+const SOURCE_STYLE: Record<ExpenseSource, { active: string; dot: string }> = {
+  cash: {
+    active: 'bg-neutral-900 text-white border-neutral-900 font-semibold',
+    dot: 'bg-neutral-400',
+  },
+  paypay: {
+    active: 'bg-rose-50 text-rose-800 border-rose-500 font-semibold',
+    dot: 'bg-rose-500',
+  },
+  suica: {
+    active: 'bg-lime-50 text-lime-800 border-lime-500 font-semibold',
+    dot: 'bg-lime-600',
+  },
+  smbc: {
+    active: 'bg-emerald-50 text-emerald-800 border-emerald-500 font-semibold',
+    dot: 'bg-emerald-500',
+  },
+  jcb: {
+    active: 'bg-blue-50 text-blue-800 border-blue-500 font-semibold',
+    dot: 'bg-blue-500',
+  },
+  view: {
+    active: 'bg-purple-50 text-purple-800 border-purple-500 font-semibold',
+    dot: 'bg-purple-500',
+  },
+};
+
+const SOURCE_DOT: Record<ExpenseSource, string> = {
+  cash: 'bg-neutral-500',
+  paypay: 'bg-rose-500',
+  suica: 'bg-lime-600',
+  smbc: 'bg-emerald-500',
+  jcb: 'bg-blue-500',
+  view: 'bg-purple-500',
+};
+
 const SOURCE_BADGE: Record<ExpenseSource, string> = {
   cash: 'bg-neutral-100 text-neutral-700 border-neutral-200',
   paypay: 'bg-rose-50 text-rose-700 border-rose-200',
@@ -80,6 +123,7 @@ function makeEmptyDraft(defaultSource: ExpenseSource, currentMonth: number): Dra
 export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
   today,
   defaultExpenseSource,
+  cardSchedules,
   refreshKey,
   onChanged,
 }) => {
@@ -87,8 +131,10 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
   const currentYear = Number(today.slice(0, 4));
   const currentMonth = Number(today.slice(5, 7));
 
-  const [subs, setSubs] = useState<Subscription[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { subscriptions: cachedSubs } = useDataCache();
+  const subs = cachedSubs ?? [];
+  const loading = cachedSubs === null;
+  const didAutoOpenRef = useRef(false);
   const [showAddForm, setShowAddForm] = useState(false);
   const [draft, setDraft] = useState<DraftSub>(() =>
     makeEmptyDraft(defaultExpenseSource, currentMonth)
@@ -107,25 +153,28 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
   const [editSource, setEditSource] = useState<ExpenseSource>(defaultExpenseSource);
   const [editSyncCurrentMonth, setEditSyncCurrentMonth] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
+  useScrollLock(Boolean(editTarget));
 
-  const load = async () => {
-    setLoading(true);
+  const load = async (force = false) => {
     try {
-      const res = await api.getSubscriptions();
-      setSubs(res.subscriptions);
-      if (res.subscriptions.length === 0) {
-        setShowAddForm(true);
-      }
+      await ensureSubscriptions(refreshKey, force);
     } catch (err) {
       setError(err instanceof Error ? err.message : '読み込みに失敗しました');
-    } finally {
-      setLoading(false);
     }
   };
 
   useEffect(() => {
-    load();
+    void load(false);
   }, [refreshKey]);
+
+  useEffect(() => {
+    if (!didAutoOpenRef.current && cachedSubs !== null) {
+      didAutoOpenRef.current = true;
+      if (cachedSubs.length === 0) {
+        setShowAddForm(true);
+      }
+    }
+  }, [cachedSubs]);
 
   const showMessage = (msg: string) => {
     setToast(msg);
@@ -180,7 +229,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         : `${formatDateShort(debitDate)} に${SOURCE_LABELS[r.source]}から自動減算予定`;
     }
 
-    const due = getSubscriptionCardDueDate(r.source, targetYm);
+    const due = getSubscriptionCardDueDate(r.source, targetYm, cardSchedules);
     return `${Number(targetYm.slice(5, 7))}月計上 → ${formatDateShort(due)} 引落`;
   };
 
@@ -211,7 +260,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         ],
         applyCurrentMonth,
       });
-      setSubs(res.subscriptions);
+      setSubscriptionsCache(res.subscriptions, refreshKey);
       setDraft(makeEmptyDraft(defaultExpenseSource, currentMonth));
       setShowAddForm(false);
       showMessage(
@@ -253,7 +302,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         source: editSource,
         syncCurrentMonth: editSyncCurrentMonth,
       });
-      setSubs(res.subscriptions);
+      setSubscriptionsCache(res.subscriptions, refreshKey);
       setEditTarget(null);
       showMessage(
         editSyncCurrentMonth
@@ -269,15 +318,20 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
   };
 
   const handleToggleActive = async (sub: Subscription) => {
+    setSavingEdit(true);
+    setError(null);
     try {
       const res = await api.updateSubscription(sub.id, { active: !sub.active });
-      setSubs(res.subscriptions);
+      setSubscriptionsCache(res.subscriptions, refreshKey);
+      setEditTarget(null);
       showMessage(
         !sub.active ? `「${sub.name}」を再開しました` : `「${sub.name}」を一時停止しました`
       );
       onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : '状態変更に失敗しました');
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -285,46 +339,50 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
     const deleteThisMonth =
       sub.postedThisMonth &&
       window.confirm(
-        `「${sub.name}」を削除します。\n今月すでに計上された支出も一緒に削除しますか？\n（OK = 今月の支出も削除 / キャンセル = サブスク定義だけ削除）`
+        `「${sub.name}」を削除します。\n今月すでに計上された支出も一緒に削除しますか？\n（OK = 今月の支出も削除 / キャンセル = 定額支払の定義だけ削除）`
       );
     if (!sub.postedThisMonth && !window.confirm(`「${sub.name}」を削除しますか？`)) {
       return;
     }
+    setSavingEdit(true);
+    setError(null);
     try {
       await api.deleteSubscription(sub.id, deleteThisMonth);
-      await load();
+      setEditTarget(null);
+      await load(true);
       showMessage(`「${sub.name}」を削除しました`);
       onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : '削除に失敗しました');
+    } finally {
+      setSavingEdit(false);
     }
   };
 
   return (
     <div className="space-y-4">
       {/* Summary Card */}
-      <section className="rounded-2xl bg-white border border-neutral-200 p-4">
-        <div className="flex items-start justify-between gap-2">
+      <section className="ios-card p-4">
+        <div className="min-h-[60px] flex items-start justify-between gap-2">
           <div>
-            <div className="text-xs text-neutral-500 flex items-center gap-1.5">
-              <Repeat className="w-3.5 h-3.5" />
+            <div className="text-xs text-[#8E8E93] flex items-center gap-1.5">
               <span>定額支払 月額換算（有効 {totals.activeCount}件）</span>
               <InfoButton
                 title="定額支払の自動計上"
                 content="毎月分・該当月の年額分を自動で支出に計上します。カード払いは登録月の翌月支払日（土日祝は翌平日）、現金払いは指定日に現金残高から自動減算されます。"
               />
             </div>
-            <div className="text-3xl font-bold tabular-nums text-neutral-900 mt-0.5">
+            <div className="text-3xl font-bold tabular-nums text-[#1C1C1E] mt-0.5">
               {formatYen(totals.monthlyEquivalent)}
-              <span className="text-xs font-normal text-neutral-500"> /月</span>
+              <span className="text-xs font-normal text-[#8E8E93]"> /月</span>
             </div>
           </div>
           <div className="text-right">
-            <div className="text-[10px] text-neutral-500">年間総額</div>
-            <div className="text-base font-bold tabular-nums text-neutral-900">
+            <div className="text-[10px] text-[#8E8E93]">年間総額</div>
+            <div className="text-base font-bold tabular-nums text-[#1C1C1E]">
               {formatYen(totals.yearlyTotal)}
             </div>
-            <div className="text-[10px] text-neutral-400 tabular-nums">
+            <div className="text-[10px] text-[#AEAEB2] tabular-nums">
               月払 {formatYen(totals.monthlyOnly)} / 年払 {formatYen(totals.yearlyOnly)}
             </div>
           </div>
@@ -333,7 +391,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
         <button
           type="button"
           onClick={() => setShowAddForm((v) => !v)}
-          className="mt-3.5 w-full py-2.5 px-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition"
+          className="mt-3.5 w-full h-10 px-3 rounded-[12px] bg-[#1C1C1E] active:opacity-80 text-white font-semibold text-xs flex items-center justify-center gap-1.5 transition"
         >
           {showAddForm ? (
             <>
@@ -350,12 +408,12 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
       </section>
 
       {toast && (
-        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium">
+        <div className="p-3 rounded-[14px] bg-emerald-500/10 text-emerald-800 text-xs font-medium">
           {toast}
         </div>
       )}
       {error && (
-        <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-medium">
+        <div className="p-3 rounded-[14px] bg-red-500/10 text-red-700 text-xs font-medium">
           {error}
         </div>
       )}
@@ -364,14 +422,14 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
       {showAddForm && (
         <form
           onSubmit={handleAddSubmit}
-          className="rounded-2xl bg-white border border-neutral-300 p-4 space-y-3"
+          className="ios-card p-4 space-y-3"
         >
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-neutral-900">新規追加</h3>
+            <h3 className="text-sm font-bold text-[#1C1C1E]">新規追加</h3>
             <button
               type="button"
               onClick={() => setShowAddForm(false)}
-              className="p-1 text-neutral-400 hover:text-neutral-900"
+              className="w-7 h-7 rounded-full bg-black/[0.05] active:bg-black/[0.1] flex items-center justify-center text-[#8E8E93]"
               aria-label="閉じる"
             >
               <X className="w-4 h-4" />
@@ -384,24 +442,24 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                 key={tpl.name}
                 type="button"
                 onClick={() => applyTemplate(tpl)}
-                className="px-2.5 py-1 rounded-full bg-neutral-100 hover:bg-neutral-200 text-[11px] text-neutral-700 transition"
+                className="px-2.5 py-1 rounded-full bg-[#F2F2F7] active:bg-black/[0.1] text-[11px] text-[#3A3A3C] transition"
               >
                 {tpl.name}
-                <span className="text-neutral-400 ml-1">
+                <span className="text-[#AEAEB2] ml-1">
                   {tpl.cycle === 'yearly' ? '年' : '月'}
                 </span>
               </button>
             ))}
           </div>
 
-          <div className="grid grid-cols-2 bg-neutral-100 p-1 rounded-xl">
+          <div className="grid grid-cols-2 ios-segmented">
             <button
               type="button"
               onClick={() => updateDraft({ cycle: 'monthly' })}
-              className={`py-1.5 rounded-lg text-xs font-semibold transition ${
+              className={`py-1.5 rounded-[9px] text-xs font-semibold transition ${
                 draft.cycle === 'monthly'
-                  ? 'bg-white text-neutral-900 shadow-xs'
-                  : 'text-neutral-500'
+                  ? 'ios-segmented-active'
+                  : 'text-[#636366]'
               }`}
             >
               月ごと
@@ -409,10 +467,10 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
             <button
               type="button"
               onClick={() => updateDraft({ cycle: 'yearly' })}
-              className={`py-1.5 rounded-lg text-xs font-semibold transition ${
+              className={`py-1.5 rounded-[9px] text-xs font-semibold transition ${
                 draft.cycle === 'yearly'
-                  ? 'bg-white text-neutral-900 shadow-xs'
-                  : 'text-neutral-500'
+                  ? 'ios-segmented-active'
+                  : 'text-[#636366]'
               }`}
             >
               年ごと
@@ -426,12 +484,12 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                 value={draft.name}
                 onChange={(e) => updateDraft({ name: e.target.value })}
                 placeholder="サービス名"
-                className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 focus:border-neutral-900 focus:bg-white px-3 py-2 text-sm text-neutral-900 outline-none"
+                className="w-full rounded-[12px] bg-[#F2F2F7]/85 border border-transparent focus:border-[#1C1C1E] focus:bg-white px-3 py-2 text-sm text-[#1C1C1E] placeholder:text-[#AEAEB2] outline-none"
               />
             </div>
             <div className={draft.cycle === 'yearly' ? 'col-span-4' : 'col-span-5'}>
-              <div className="flex items-center rounded-xl bg-[#f6f7f9] border border-neutral-200 focus-within:border-neutral-900 focus-within:bg-white px-2.5 py-2">
-                <span className="text-xs text-neutral-400 mr-1">¥</span>
+              <div className="flex items-center rounded-[12px] bg-[#F2F2F7]/85 border border-transparent focus-within:border-[#1C1C1E] focus-within:bg-white px-2.5 py-2">
+                <span className="text-xs text-[#AEAEB2] mr-1">¥</span>
                 <input
                   type="text"
                   inputMode="numeric"
@@ -442,7 +500,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                     })
                   }
                   placeholder={draft.cycle === 'yearly' ? '年額' : '月額'}
-                  className="w-full bg-transparent text-sm font-bold tabular-nums text-neutral-900 outline-none"
+                  className="w-full bg-transparent text-sm font-bold tabular-nums text-[#1C1C1E] placeholder:text-[#AEAEB2] outline-none"
                 />
               </div>
             </div>
@@ -453,7 +511,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                   onChange={(e) =>
                     updateDraft({ billingMonth: Number(e.target.value) })
                   }
-                  className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-2 py-2 text-sm font-semibold text-neutral-900 outline-none"
+                  className="w-full h-full rounded-[12px] bg-[#F2F2F7]/85 border border-transparent px-2 py-2 text-sm font-semibold text-[#1C1C1E] outline-none"
                   aria-label="請求月"
                 >
                   {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
@@ -474,10 +532,10 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                   key={src}
                   type="button"
                   onClick={() => updateDraft({ source: src })}
-                  className={`py-2 px-2 rounded-xl text-xs border transition whitespace-nowrap ${
+                  className={`py-2 px-2 rounded-[12px] text-xs border transition whitespace-nowrap ${
                     active
                       ? SOURCE_BADGE[src] + ' font-bold'
-                      : 'bg-white border-neutral-200 text-neutral-500 hover:text-neutral-900'
+                      : 'bg-[#F2F2F7]/75 border-transparent text-[#636366]'
                   }`}
                 >
                   {SOURCE_LABELS[src]}
@@ -487,8 +545,8 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
           </div>
 
           {!isCardSource(draft.source) && (
-            <div className="flex items-center justify-between gap-2 rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2">
-              <span className="text-xs font-medium text-neutral-600">
+            <div className="flex items-center justify-between gap-2 ios-inset px-3 py-2">
+              <span className="text-xs font-medium text-[#636366]">
                 {SOURCE_LABELS[draft.source]}引き落とし日
               </span>
               <select
@@ -496,7 +554,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                 onChange={(e) =>
                   updateDraft({ billingDay: Number(e.target.value) })
                 }
-                className="rounded-lg bg-white border border-neutral-300 px-2 py-1 text-xs font-semibold text-neutral-900 outline-none"
+                className="rounded-[10px] bg-white px-2.5 py-1 text-xs font-semibold text-[#1C1C1E] outline-none shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
                 aria-label="引き落とし日"
               >
                 {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
@@ -508,32 +566,28 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
             </div>
           )}
 
-          <div className="text-[11px] text-neutral-500 flex items-center gap-1.5">
-            <CreditCard className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
-            <span>{getDraftDuePreview(draft)}</span>
-          </div>
+          <div className="text-[11px] text-[#8E8E93]">{getDraftDuePreview(draft)}</div>
 
-          <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#f6f7f9] border border-neutral-200 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={applyCurrentMonth}
-              onChange={(e) => setApplyCurrentMonth(e.target.checked)}
-              className="mt-0.5 w-4 h-4 accent-neutral-900 rounded"
-            />
+          <div className="flex items-center justify-between gap-3 p-3 ios-inset">
             <div className="text-xs">
-              <div className="font-semibold text-neutral-800">
-                今月分（{formatYearMonth(currentYearMonth)}）から対象にする
+              <div className="font-semibold text-[#1C1C1E]">
+                今月分（{formatYearMonth(currentYearMonth)}）から対象
               </div>
-              <div className="text-[11px] text-neutral-500">
+              <div className="text-[11px] text-[#8E8E93]">
                 オフにすると来月から適用されます
               </div>
             </div>
-          </label>
+            <IosSwitch
+              checked={applyCurrentMonth}
+              onChange={setApplyCurrentMonth}
+              ariaLabel="今月分から対象にする"
+            />
+          </div>
 
           <button
             type="submit"
             disabled={submitting || !isDraftValid}
-            className="w-full py-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-sm disabled:opacity-40 transition"
+            className="w-full py-3 rounded-[14px] bg-[#1C1C1E] active:opacity-80 text-white font-semibold text-sm disabled:opacity-40 transition"
           >
             {submitting ? '追加中...' : '追加する'}
           </button>
@@ -542,277 +596,304 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
 
       {/* List */}
       {loading && subs.length === 0 ? (
-        <div className="text-center py-8 text-sm text-neutral-400">読み込み中...</div>
+        <div className="text-center py-8 text-sm text-[#8E8E93]">読み込み中...</div>
       ) : subs.length === 0 ? (
-        <div className="rounded-2xl bg-white border border-neutral-200 p-6 text-center">
-          <CalendarClock className="w-7 h-7 text-neutral-300 mx-auto mb-2" />
-          <p className="text-sm text-neutral-600">登録済みの定額支払はまだありません</p>
-          <p className="text-xs text-neutral-400 mt-1">
+        <div className="ios-card p-6 text-center">
+          <p className="text-sm text-[#636366]">登録済みの定額支払はまだありません</p>
+          <p className="text-xs text-[#AEAEB2] mt-1">
             「新規追加」から月額・年額の支払いを登録できます
           </p>
         </div>
       ) : (
-        <div className="space-y-2.5">
+        <div className="ios-card overflow-hidden divide-y divide-black/[0.05]">
           {subs.map((sub) => (
-            <div
+            <button
               key={sub.id}
-              className={`rounded-2xl border p-3.5 transition ${
-                sub.active
-                  ? 'bg-white border-neutral-200'
-                  : 'bg-neutral-50 border-neutral-200/70 opacity-65'
+              type="button"
+              onClick={() => openEdit(sub)}
+              className={`w-full px-4 py-3 flex items-center justify-between gap-3 text-left active:bg-black/[0.03] transition ${
+                sub.active ? '' : 'opacity-55'
               }`}
             >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-sm font-bold text-neutral-900 truncate">{sub.name}</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 text-neutral-700 font-medium">
-                      {sub.cycle === 'yearly'
-                        ? !isCardSource(sub.source)
-                          ? `毎年 ${sub.billingMonth}月${sub.billingDay ?? 1}日`
-                          : `毎年 ${sub.billingMonth}月`
-                        : !isCardSource(sub.source)
-                          ? `毎月 ${sub.billingDay ?? 1}日`
-                          : '毎月'}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-sm font-bold text-[#1C1C1E] truncate">{sub.name}</span>
+                  {!sub.active && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-black/[0.06] text-[#636366] shrink-0">
+                      停止中
                     </span>
-                    <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${SOURCE_BADGE[sub.source]}`}
-                    >
-                      {SOURCE_LABELS[sub.source]}
-                    </span>
-                    {!sub.active && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-neutral-200 text-neutral-600">
-                        停止中
-                      </span>
-                    )}
-                  </div>
+                  )}
+                </div>
 
-                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-neutral-500">
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[#8E8E93]">
+                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${SOURCE_DOT[sub.source]}`} />
+                  <span>{SOURCE_LABELS[sub.source]}</span>
+                  <span>
+                    ·{' '}
+                    {sub.cycle === 'yearly'
+                      ? !isCardSource(sub.source)
+                        ? `毎年 ${sub.billingMonth}月${sub.billingDay ?? 1}日`
+                        : `毎年 ${sub.billingMonth}月`
+                      : !isCardSource(sub.source)
+                        ? `毎月 ${sub.billingDay ?? 1}日`
+                        : '毎月'}
+                  </span>
+                  {sub.active && sub.nextDueDate && (
+                    <span>· 次回 {formatDateShort(sub.nextDueDate)}</span>
+                  )}
+                </div>
+
+                {(sub.postedThisMonth || sub.cycle === 'yearly') && (
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px]">
                     {sub.postedThisMonth && (
-                      <span className="inline-flex items-center gap-1 text-emerald-700">
+                      <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
                         <CheckCircle2 className="w-3 h-3" />
                         今月計上済
                       </span>
                     )}
-                    {sub.active && sub.nextDueDate && (
-                      <span>次回引落予定: {formatDateShort(sub.nextDueDate)}</span>
-                    )}
                     {sub.cycle === 'yearly' && (
-                      <span className="tabular-nums text-neutral-400">
-                        (月換算 {formatYen(Math.round(sub.amount / 12))})
+                      <span className="tabular-nums text-[#AEAEB2]">
+                        月換算 {formatYen(Math.round(sub.amount / 12))}
                       </span>
                     )}
                   </div>
-                </div>
-
-                <div className="text-right shrink-0">
-                  <div className="text-base font-bold tabular-nums text-neutral-900">
-                    {formatYen(sub.amount)}
-                  </div>
-                  <div className="text-[10px] text-neutral-400">
-                    {sub.cycle === 'yearly' ? '/年' : '/月'}
-                  </div>
-                </div>
+                )}
               </div>
 
-              <div className="mt-2.5 pt-2 border-t border-neutral-100 flex items-center justify-end gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => handleToggleActive(sub)}
-                  className="px-2.5 py-1.5 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-[11px] text-neutral-700 flex items-center gap-1"
-                >
-                  {sub.active ? (
-                    <>
-                      <PauseCircle className="w-3.5 h-3.5 text-amber-600" />
-                      停止
-                    </>
-                  ) : (
-                    <>
-                      <PlayCircle className="w-3.5 h-3.5 text-emerald-600" />
-                      再開
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openEdit(sub)}
-                  className="p-1.5 rounded-lg bg-neutral-100 hover:bg-neutral-200 text-neutral-600"
-                  aria-label="編集"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDelete(sub)}
-                  className="p-1.5 rounded-lg bg-neutral-100 hover:bg-red-50 text-neutral-500 hover:text-red-600"
-                  aria-label="削除"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+              <div className="text-right shrink-0">
+                <div className="text-base font-bold tabular-nums text-[#1C1C1E]">
+                  {formatYen(sub.amount)}
+                </div>
+                <div className="text-[10px] text-[#AEAEB2]">
+                  {sub.cycle === 'yearly' ? '/年' : '/月'}
+                </div>
               </div>
-            </div>
+            </button>
           ))}
         </div>
       )}
 
-      {/* Edit Modal */}
+      {/* Edit Modal (支出を記録と統一デザイン) */}
       {editTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-[2px]"
+          className="animate-ios-fade fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 backdrop-blur-[2px]"
           onClick={(e) => {
             if (e.target === e.currentTarget) setEditTarget(null);
           }}
         >
-          <form
-            onSubmit={handleSaveEdit}
-            className="w-full max-w-md rounded-t-3xl sm:rounded-2xl bg-white border border-neutral-200 p-5 space-y-3.5 shadow-xl max-h-[calc(92dvh-env(safe-area-inset-top))] overflow-y-auto overscroll-contain safe-bottom"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold text-neutral-900">定額支払を編集</h3>
-              <button
-                type="button"
-                onClick={() => setEditTarget(null)}
-                className="p-2 rounded-lg bg-neutral-100 text-neutral-500"
-              >
-                <X className="w-4 h-4" />
-              </button>
+          <div className="animate-ios-sheet w-full max-w-lg rounded-t-[28px] sm:rounded-[22px] bg-white shadow-xl flex flex-col max-h-[calc(92dvh-env(safe-area-inset-top))] overflow-hidden">
+            {/* Sticky Header */}
+            <div className="shrink-0 bg-white px-5 pt-2.5 pb-3 border-b border-black/[0.05]">
+              <div className="w-9 h-1 rounded-full bg-black/15 mx-auto mb-3 sm:hidden" />
+              <div className="flex items-center justify-between gap-3">
+                <h3 className="text-base font-bold text-[#1C1C1E]">定額支払を編集</h3>
+                <button
+                  type="button"
+                  onClick={() => setEditTarget(null)}
+                  className="w-8 h-8 rounded-full bg-black/[0.05] active:bg-black/[0.1] flex items-center justify-center text-[#8E8E93] transition"
+                  aria-label="閉じる"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
-            <div>
-              <label className="block text-xs text-neutral-500 mb-1">サービス名</label>
-              <input
-                type="text"
-                value={editName}
-                onChange={(e) => setEditName(e.target.value)}
-                className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2 text-sm text-neutral-900 outline-none"
-              />
-            </div>
+            <form onSubmit={handleSaveEdit} className="flex flex-col min-h-0">
+              {/* Scrollable Body */}
+              <div className="overflow-y-auto overscroll-contain px-5 pt-4 pb-3 space-y-3">
+                {/* 1. 周期 */}
+                <div className="flex items-center gap-2">
+                  <div className="grid grid-cols-2 ios-segmented flex-1">
+                    <button
+                      type="button"
+                      onClick={() => setEditCycle('monthly')}
+                      className={`py-2 rounded-[9px] text-xs font-semibold transition ${
+                        editCycle === 'monthly'
+                          ? 'ios-segmented-active'
+                          : 'text-[#636366]'
+                      }`}
+                    >
+                      月ごと
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditCycle('yearly')}
+                      className={`py-2 rounded-[9px] text-xs font-semibold transition ${
+                        editCycle === 'yearly'
+                          ? 'ios-segmented-active'
+                          : 'text-[#636366]'
+                      }`}
+                    >
+                      年ごと
+                    </button>
+                  </div>
+                  {editCycle === 'yearly' && (
+                    <select
+                      value={editBillingMonth}
+                      onChange={(e) => setEditBillingMonth(Number(e.target.value))}
+                      className="rounded-[12px] bg-[#F2F2F7]/85 border border-transparent px-3 py-2 text-xs font-semibold text-[#1C1C1E] shrink-0"
+                      aria-label="請求月"
+                    >
+                      {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                        <option key={m} value={m}>
+                          {m}月
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setEditCycle('monthly')}
-                className={`py-2 rounded-xl text-xs font-semibold border ${
-                  editCycle === 'monthly'
-                    ? 'bg-neutral-900 text-white border-neutral-900'
-                    : 'bg-white text-neutral-600 border-neutral-200'
-                }`}
-              >
-                月ごと
-              </button>
-              <button
-                type="button"
-                onClick={() => setEditCycle('yearly')}
-                className={`py-2 rounded-xl text-xs font-semibold border ${
-                  editCycle === 'yearly'
-                    ? 'bg-neutral-900 text-white border-neutral-900'
-                    : 'bg-white text-neutral-600 border-neutral-200'
-                }`}
-              >
-                年ごと
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="block text-xs text-neutral-500 mb-1">
-                  {editCycle === 'yearly' ? '年額（円）' : '月額（円）'}
-                </label>
+                {/* 2. 名称 */}
                 <input
                   type="text"
-                  inputMode="numeric"
-                  value={editAmountStr}
-                  onChange={(e) => setEditAmountStr(e.target.value.replace(/[^\d]/g, ''))}
-                  className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2 text-sm font-bold tabular-nums text-neutral-900 outline-none"
+                  value={editName}
+                  autoComplete="off"
+                  enterKeyHint="done"
+                  onChange={(e) => setEditName(e.target.value)}
+                  placeholder="名称"
+                  className="w-full rounded-[12px] bg-[#F2F2F7]/85 border border-transparent focus:border-[#1C1C1E] focus:bg-white px-3.5 py-2.5 text-sm text-[#1C1C1E] placeholder:text-[#AEAEB2] outline-none transition"
                 />
-              </div>
-              {editCycle === 'yearly' && (
-                <div>
-                  <label className="block text-xs text-neutral-500 mb-1">請求月</label>
-                  <select
-                    value={editBillingMonth}
-                    onChange={(e) => setEditBillingMonth(Number(e.target.value))}
-                    className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2 text-sm text-neutral-900"
-                  >
-                    {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
-                      <option key={m} value={m}>
-                        {m}月
-                      </option>
-                    ))}
-                  </select>
+
+                {/* 3. 金額 */}
+                <div className="relative flex items-center bg-[#F2F2F7]/85 border border-transparent focus-within:border-[#1C1C1E] focus-within:bg-white rounded-[12px] px-4 py-3 transition">
+                  <span className="text-2xl font-bold text-[#AEAEB2] mr-2">¥</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    enterKeyHint="done"
+                    value={editAmountStr}
+                    onChange={(e) => setEditAmountStr(e.target.value.replace(/[^\d]/g, ''))}
+                    placeholder="0"
+                    className="w-full bg-transparent text-3xl font-bold tabular-nums text-[#1C1C1E] outline-none placeholder:text-[#C7C7CC]"
+                  />
+                  {editAmountStr && (
+                    <button
+                      type="button"
+                      onClick={() => setEditAmountStr('')}
+                      className="text-xs px-2.5 py-1 rounded-full bg-black/[0.06] text-[#636366] active:bg-black/[0.12] shrink-0 transition"
+                    >
+                      クリア
+                    </button>
+                  )}
                 </div>
-              )}
-            </div>
 
-            <div>
-              <label className="block text-xs text-neutral-500 mb-1">使用する財源</label>
-              <div className="grid grid-cols-2 gap-1.5">
-                {WALLET_SOURCES.flatMap((w, i) => [w, CARD_SOURCES[i]]).map((src) => (
-                  <button
-                    key={src}
-                    type="button"
-                    onClick={() => setEditSource(src)}
-                    className={`py-2 px-2 rounded-xl text-xs border whitespace-nowrap ${
-                      editSource === src
-                        ? SOURCE_BADGE[src] + ' font-bold'
-                        : 'bg-white border-neutral-200 text-neutral-500'
-                    }`}
-                  >
-                    {SOURCE_LABELS[src]}
-                  </button>
-                ))}
+                {/* 4. 財源（支出を記録と同じ2列デザイン） */}
+                <div className="grid grid-cols-2 gap-2">
+                  {WALLET_SOURCES.flatMap((w, i) => [w, CARD_SOURCES[i]]).map((src) => {
+                    const active = editSource === src;
+                    const style = SOURCE_STYLE[src];
+                    const isCard = isCardSource(src);
+                    return (
+                      <button
+                        key={src}
+                        type="button"
+                        onClick={() => setEditSource(src)}
+                        className={`flex items-center justify-between gap-1 px-3 py-2.5 rounded-[12px] border text-xs whitespace-nowrap active:scale-[0.98] transition ${
+                          active
+                            ? style.active
+                            : 'bg-[#F2F2F7]/75 border-transparent text-[#3A3A3C]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${style.dot}`} />
+                          <span className="whitespace-nowrap">{SOURCE_LABELS[src]}</span>
+                        </span>
+                        {isCard ? (
+                          <span className="text-[10px] opacity-65 whitespace-nowrap shrink-0 tabular-nums">
+                            {(cardSchedules?.[src]?.paymentDay ?? CARD_DEFINITIONS[src].paymentDay) === 31
+                              ? '月末'
+                              : `${cardSchedules?.[src]?.paymentDay ?? CARD_DEFINITIONS[src].paymentDay}日`}
+                          </span>
+                        ) : (
+                          <Wallet className="w-3.5 h-3.5 opacity-45 shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* 5. 引き落とし日（非カード時） */}
+                {!isCardSource(editSource) && (
+                  <div className="ios-inset flex items-center justify-between gap-2 px-3.5 py-2.5">
+                    <span className="text-xs font-medium text-[#636366]">
+                      {SOURCE_LABELS[editSource]}引き落とし日
+                    </span>
+                    <select
+                      value={editBillingDay}
+                      onChange={(e) => setEditBillingDay(Number(e.target.value))}
+                      className="rounded-[10px] bg-white px-2.5 py-1 text-xs font-semibold text-[#1C1C1E] outline-none shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+                      aria-label="引き落とし日"
+                    >
+                      {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                        <option key={d} value={d}>
+                          {d === 31 ? '31日（月末）' : `${d}日`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {/* 6. 今月計上済み反映 */}
+                {editTarget.postedThisMonth && (
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 ios-inset">
+                    <div className="text-xs">
+                      <div className="font-semibold text-[#1C1C1E]">
+                        今月すでに計上済みの支出にも反映
+                      </div>
+                      <div className="text-[11px] text-[#8E8E93]">
+                        オフのまま保存すると次回請求分から適用されます
+                      </div>
+                    </div>
+                    <IosSwitch
+                      checked={editSyncCurrentMonth}
+                      onChange={setEditSyncCurrentMonth}
+                      ariaLabel="今月すでに計上済みの支出にも反映する"
+                    />
+                  </div>
+                )}
               </div>
-            </div>
 
-            {!isCardSource(editSource) && (
-              <div>
-                <label className="block text-xs text-neutral-500 mb-1">
-                  {SOURCE_LABELS[editSource]}引き落とし日（指定日に残高から自動減算）
-                </label>
-                <select
-                  value={editBillingDay}
-                  onChange={(e) => setEditBillingDay(Number(e.target.value))}
-                  className="w-full rounded-xl bg-[#f6f7f9] border border-neutral-200 px-3 py-2 text-sm font-semibold text-neutral-900"
+              {/* Pinned Footer: 停止 → 削除 → 変更を保存 */}
+              <div className="shrink-0 px-5 pt-2.5 pb-4 bg-white border-t border-black/[0.05] safe-bottom flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleToggleActive(editTarget)}
+                  disabled={savingEdit}
+                  className={`w-12 h-12 rounded-[14px] flex items-center justify-center shrink-0 transition disabled:opacity-40 ${
+                    editTarget.active
+                      ? 'bg-amber-50 text-amber-600 active:bg-amber-100'
+                      : 'bg-emerald-50 text-emerald-600 active:bg-emerald-100'
+                  }`}
+                  aria-label={editTarget.active ? '停止' : '再開'}
+                  title={editTarget.active ? '停止' : '再開'}
                 >
-                  {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
-                    <option key={d} value={d}>
-                      {d === 31 ? '31日（月末）' : `${d}日`}
-                    </option>
-                  ))}
-                </select>
-                <p className="text-[10px] text-neutral-400 mt-1">
-                  29〜31日を指定した場合、日数が少ない月は月末日に自動調整されます
-                </p>
+                  {editTarget.active ? (
+                    <PauseCircle className="w-5 h-5" />
+                  ) : (
+                    <PlayCircle className="w-5 h-5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDelete(editTarget)}
+                  disabled={savingEdit}
+                  className="w-12 h-12 rounded-[14px] bg-red-50 text-red-600 active:bg-red-100 flex items-center justify-center shrink-0 transition disabled:opacity-40"
+                  aria-label="削除"
+                  title="削除"
+                >
+                  <Trash2 className="w-5 h-5" />
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEdit}
+                  className="flex-1 h-12 rounded-[14px] bg-[#1C1C1E] active:opacity-80 text-white font-semibold text-sm transition active:scale-[0.98] disabled:opacity-40"
+                >
+                  {savingEdit ? '保存中...' : '変更を保存'}
+                </button>
               </div>
-            )}
-
-            {editTarget.postedThisMonth && (
-              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-[#f6f7f9] border border-neutral-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={editSyncCurrentMonth}
-                  onChange={(e) => setEditSyncCurrentMonth(e.target.checked)}
-                  className="mt-0.5 w-4 h-4 accent-neutral-900 rounded"
-                />
-                <div className="text-xs">
-                  <div className="font-semibold text-neutral-800">
-                    今月すでに計上済みの支出にも反映する
-                  </div>
-                  <div className="text-[11px] text-neutral-500">
-                    オフのまま保存すると今月・過去の履歴は改変されず、次回請求分から新しい料金が適用されます
-                  </div>
-                </div>
-              </label>
-            )}
-
-            <button
-              type="submit"
-              disabled={savingEdit}
-              className="w-full py-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 text-white font-semibold text-sm transition disabled:opacity-40"
-            >
-              {savingEdit ? '保存中...' : '変更を保存'}
-            </button>
-          </form>
+            </form>
+          </div>
         </div>
       )}
     </div>
