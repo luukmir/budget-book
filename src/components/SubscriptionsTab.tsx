@@ -625,11 +625,12 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                   )}
                 </div>
 
-                <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[#8E8E93]">
-                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${SOURCE_DOT[sub.source]}`} />
-                  <span>{SOURCE_LABELS[sub.source]}</span>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#8E8E93]">
+                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${SOURCE_DOT[sub.source]}`} />
+                    <span>{SOURCE_LABELS[sub.source]}</span>
+                  </span>
                   <span>
-                    ·{' '}
                     {sub.cycle === 'yearly'
                       ? !isCardSource(sub.source)
                         ? `毎年 ${sub.billingMonth}月${sub.billingDay ?? 1}日`
@@ -639,7 +640,7 @@ export const SubscriptionsTab: React.FC<SubscriptionsTabProps> = ({
                         : '毎月'}
                   </span>
                   {sub.active && sub.nextDueDate && (
-                    <span>· 次回 {formatDateShort(sub.nextDueDate)}</span>
+                    <span>次回 {formatDateShort(sub.nextDueDate)}</span>
                   )}
                 </div>
 
